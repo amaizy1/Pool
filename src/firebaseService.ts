@@ -4574,9 +4574,10 @@ export async function executeWalletTransfer(
       });
 
       // 9. Send Real-time system notifications to both users
-      const msgRecipientRef = doc(collection(db, "support_messages"));
+      const recvMsgId = `msg_recv_${transferId}`;
+      const msgRecipientRef = doc(db, "support_messages", recvMsgId);
       transaction.set(msgRecipientRef, {
-        id: `msg_recv_${transferId}`,
+        id: recvMsgId,
         userId: recipientData.id,
         userEmail: recipientData.email,
         userName: recipientData.name || recipientData.email?.split("@")[0] || "Trader",
@@ -4586,9 +4587,10 @@ export async function executeWalletTransfer(
         createdAt: nowISO
       });
 
-      const msgSenderRef = doc(collection(db, "support_messages"));
+      const sendMsgId = `msg_send_${transferId}`;
+      const msgSenderRef = doc(db, "support_messages", sendMsgId);
       transaction.set(msgSenderRef, {
-        id: `msg_send_${transferId}`,
+        id: sendMsgId,
         userId: senderData.id,
         userEmail: senderData.email,
         userName: senderData.name || senderData.email?.split("@")[0] || "Trader",

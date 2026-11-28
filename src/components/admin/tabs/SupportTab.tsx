@@ -67,6 +67,43 @@ const CANNED_RESPONSES = [
   }
 ];
 
+const safeStr = (val: unknown, fallback = ""): string => {
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  return fallback;
+};
+
+const safeTimeMs = (val: any): number => {
+  if (!val) return 0;
+  if (typeof val?.toDate === "function") {
+    const ms = val.toDate().getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (typeof val?.seconds === "number") return val.seconds * 1000;
+  const ms = new Date(val).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+};
+
+const safeFormatTime = (val: any): string => {
+  const ms = safeTimeMs(val);
+  if (!ms) return "--:--";
+  try {
+    return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  } catch {
+    return "--:--";
+  }
+};
+
+const safeFormatDateTime = (val: any): string => {
+  const ms = safeTimeMs(val);
+  if (!ms) return "N/A";
+  try {
+    return new Date(ms).toLocaleString([], { dateStyle: "short", timeStyle: "short" });
+  } catch {
+    return "N/A";
+  }
+};
+
 export const SupportTab: React.FC<SupportTabProps> = ({
   supportMessages = [],
   onTriggerNotification,
@@ -102,6 +139,7 @@ export const SupportTab: React.FC<SupportTabProps> = ({
 
   // Copy feedback
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [confirmDeleteTicketId, setConfirmDeleteTicketId] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const chatScrollContainerRef = useRef<HTMLDivElement>(null);
@@ -128,14 +166,20 @@ export const SupportTab: React.FC<SupportTabProps> = ({
     }
   };
 
+  // Safe valid tickets list (defends against any undefined/corrupted items)
+  const validMessages = useMemo(() => {
+    if (!Array.isArray(supportMessages)) return [];
+    return supportMessages.filter((m): m is SupportMessage => Boolean(m && typeof m === "object" && m.id));
+  }, [supportMessages]);
+
   // Sort messages: newest activity first (updatedAt or lastReplyAt or createdAt)
   const sortedMessages = useMemo(() => {
-    return [...supportMessages].sort((a, b) => {
-      const timeA = new Date(a.updatedAt || a.lastReplyAt || a.createdAt || 0).getTime();
-      const timeB = new Date(b.updatedAt || b.lastReplyAt || b.createdAt || 0).getTime();
+    return [...validMessages].sort((a, b) => {
+      const timeA = safeTimeMs(a.updatedAt || a.lastReplyAt || a.createdAt);
+      const timeB = safeTimeMs(b.updatedAt || b.lastReplyAt || b.createdAt);
       return timeB - timeA;
     });
-  }, [supportMessages]);
+  }, [validMessages]);
 
   // Intelligent Multi-Token Search Matcher
   const matchesSearch = (msg: SupportMessage, queryStr: string): boolean => {
@@ -151,26 +195,39 @@ export const SupportTab: React.FC<SupportTabProps> = ({
       msg.subject,
       msg.message,
       msg.lastReplyText
-    ].filter(Boolean).map(s => s!.toLowerCase());
+    ]
+      .filter((v) => v !== null && v !== undefined && v !== "")
+      .map((s) => safeStr(s).toLowerCase());
 
-    if (directFields.some(f => f.includes(cleanQ))) return true;
+    if (directFields.some((f) => f.includes(cleanQ))) return true;
 
     // 2. Thread messages content check
-    if (msg.thread?.some(t => t.text.toLowerCase().includes(cleanQ) || t.senderName.toLowerCase().includes(cleanQ))) {
+    if (
+      Array.isArray(msg.thread) &&
+      msg.thread.some(
+        (t) =>
+          t &&
+          (safeStr(t.text).toLowerCase().includes(cleanQ) ||
+            safeStr(t.senderName).toLowerCase().includes(cleanQ))
+      )
+    ) {
       return true;
     }
 
-    // 3. User profile matching in registered users (e.g. searching "mubarak8046@gmail.com" when user name="Mubarak" & email="sahana8046@gmail.com")
-    const matchedProfile = allUsers.find(u => u.id === msg.userId || u.email === msg.userEmail);
+    // 3. User profile matching in registered users
+    const safeUsers = Array.isArray(allUsers) ? allUsers : [];
+    const matchedProfile = safeUsers.find(
+      (u) => u && ((msg.userId && u.id === msg.userId) || (msg.userEmail && u.email === msg.userEmail))
+    );
     if (matchedProfile) {
-      const profileCombined = `${matchedProfile.name || ""} ${matchedProfile.email || ""} ${matchedProfile.id || ""}`.toLowerCase();
+      const profileCombined = `${safeStr(matchedProfile.name)} ${safeStr(matchedProfile.email)} ${safeStr(matchedProfile.id)}`.toLowerCase();
       if (profileCombined.includes(cleanQ)) return true;
     }
 
     // 4. Tokenized smart match: splits query into words & numbers (excluding generic domain words)
     const rawTokens = cleanQ.match(/[a-z0-9]+/g) || [];
-    const significantTokens = rawTokens.filter(t => !["gmail", "com", "yahoo", "hotmail", "org", "net", "mail"].includes(t));
-    
+    const significantTokens = rawTokens.filter((t) => !["gmail", "com", "yahoo", "hotmail", "org", "net", "mail"].includes(t));
+
     if (significantTokens.length > 0) {
       const combinedTicketText = [
         msg.userName,
@@ -180,10 +237,13 @@ export const SupportTab: React.FC<SupportTabProps> = ({
         msg.message,
         matchedProfile?.name,
         matchedProfile?.email
-      ].filter(Boolean).join(" ").toLowerCase();
+      ]
+        .map((v) => safeStr(v))
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
 
-      // If all significant tokens (e.g. "mubarak" and "8046") exist across the user/ticket profile
-      const allTokensMatch = significantTokens.every(t => combinedTicketText.includes(t));
+      const allTokensMatch = significantTokens.every((t) => combinedTicketText.includes(t));
       if (allTokensMatch) return true;
     }
 
@@ -192,17 +252,18 @@ export const SupportTab: React.FC<SupportTabProps> = ({
 
   // Count tickets needing action: where lastSender is USER or unreadByAdmin or status is OPEN
   const needsReplyCount = useMemo(() => {
-    return supportMessages.filter((m) => {
+    return validMessages.filter((m) => {
       if (m.status === "RESOLVED") return false;
-      const lastMsgInThread = m.thread && m.thread.length > 0 ? m.thread[m.thread.length - 1] : null;
+      const threadArr = Array.isArray(m.thread) ? m.thread : [];
+      const lastMsgInThread = threadArr.length > 0 ? threadArr[threadArr.length - 1] : null;
       const isUserLast = lastMsgInThread ? lastMsgInThread.sender === "USER" : m.lastSender === "USER" || !m.adminReply;
       return isUserLast || m.unreadByAdmin || m.status === "OPEN";
     }).length;
-  }, [supportMessages]);
+  }, [validMessages]);
 
-  const openCount = useMemo(() => supportMessages.filter((m) => m.status === "OPEN").length, [supportMessages]);
-  const inProgressCount = useMemo(() => supportMessages.filter((m) => m.status === "IN_PROGRESS").length, [supportMessages]);
-  const resolvedCount = useMemo(() => supportMessages.filter((m) => m.status === "RESOLVED").length, [supportMessages]);
+  const openCount = useMemo(() => validMessages.filter((m) => m.status === "OPEN").length, [validMessages]);
+  const inProgressCount = useMemo(() => validMessages.filter((m) => m.status === "IN_PROGRESS").length, [validMessages]);
+  const resolvedCount = useMemo(() => validMessages.filter((m) => m.status === "RESOLVED").length, [validMessages]);
 
   // Filtered ticket list
   const filteredMessages = useMemo(() => {
@@ -246,20 +307,27 @@ export const SupportTab: React.FC<SupportTabProps> = ({
   useEffect(() => {
     if (!selectedTicketId && filteredMessages.length > 0) {
       setSelectedTicketId(filteredMessages[0].id);
-    } else if (selectedTicketId && !supportMessages.some((m) => m.id === selectedTicketId)) {
+    } else if (selectedTicketId && !validMessages.some((m) => m.id === selectedTicketId)) {
       setSelectedTicketId(filteredMessages[0]?.id || null);
     }
-  }, [filteredMessages, selectedTicketId, supportMessages]);
+  }, [filteredMessages, selectedTicketId, validMessages]);
 
   // Active ticket object
   const activeTicket = useMemo(() => {
-    return supportMessages.find((m) => m.id === selectedTicketId) || null;
-  }, [supportMessages, selectedTicketId]);
+    return validMessages.find((m) => m.id === selectedTicketId) || null;
+  }, [validMessages, selectedTicketId]);
 
   // Lookup target user in `allUsers` to show live account details
   const activeUserProfile = useMemo(() => {
-    if (!activeTicket) return null;
-    return allUsers.find((u) => u.id === activeTicket.userId || u.email === activeTicket.userEmail) || null;
+    if (!activeTicket || !Array.isArray(allUsers)) return null;
+    return (
+      allUsers.find(
+        (u) =>
+          u &&
+          ((activeTicket.userId && u.id === activeTicket.userId) ||
+            (activeTicket.userEmail && u.email === activeTicket.userEmail))
+      ) || null
+    );
   }, [activeTicket, allUsers]);
 
   // Auto-scroll chat to bottom when active ticket or thread changes
@@ -328,11 +396,11 @@ export const SupportTab: React.FC<SupportTabProps> = ({
     }
   };
 
-  // Delete Ticket
+  // Delete Ticket (inline confirm — no window.confirm)
   const handleDeleteTicket = async (ticketId: string) => {
-    if (!window.confirm("Are you sure you want to delete this support thread?")) return;
     try {
       await deleteSupportMessage(ticketId);
+      setConfirmDeleteTicketId(null);
       onTriggerNotification?.("Support ticket removed from inbox.", "info");
       if (selectedTicketId === ticketId) {
         setSelectedTicketId(null);
@@ -379,14 +447,17 @@ export const SupportTab: React.FC<SupportTabProps> = ({
 
   // User search matches for Direct Message modal
   const matchedUsers = useMemo(() => {
-    if (!userSearchText.trim()) return allUsers.slice(0, 8);
+    const safeUsers = Array.isArray(allUsers) ? allUsers.filter((u) => u && u.id) : [];
+    if (!userSearchText.trim()) return safeUsers.slice(0, 8);
     const q = userSearchText.toLowerCase();
-    return allUsers.filter(
-      (u) =>
-        u.name?.toLowerCase().includes(q) ||
-        u.email?.toLowerCase().includes(q) ||
-        u.id?.toLowerCase().includes(q)
-    ).slice(0, 10);
+    return safeUsers
+      .filter(
+        (u) =>
+          safeStr(u.name).toLowerCase().includes(q) ||
+          safeStr(u.email).toLowerCase().includes(q) ||
+          safeStr(u.id).toLowerCase().includes(q)
+      )
+      .slice(0, 10);
   }, [allUsers, userSearchText]);
 
   return (
@@ -682,13 +753,16 @@ export const SupportTab: React.FC<SupportTabProps> = ({
             ) : (
               filteredMessages.map((msg) => {
                 const isSelected = selectedTicketId === msg.id;
-                const threadLen = msg.thread?.length || 0;
-                const lastMsgInThread = threadLen > 0 ? msg.thread![threadLen - 1] : null;
+                const threadArr = Array.isArray(msg.thread) ? msg.thread : [];
+                const threadLen = threadArr.length;
+                const lastMsgInThread = threadLen > 0 ? threadArr[threadLen - 1] : null;
                 const isLastFromUser = lastMsgInThread ? lastMsgInThread.sender === "USER" : msg.lastSender === "USER" || !msg.adminReply;
                 const needsAttention = msg.status !== "RESOLVED" && (isLastFromUser || msg.unreadByAdmin);
 
-                const latestTextSnippet = lastMsgInThread ? lastMsgInThread.text : msg.lastReplyText || msg.message;
-                const latestTime = lastMsgInThread ? lastMsgInThread.timestamp : msg.lastReplyAt || msg.updatedAt || msg.createdAt;
+                const latestTextSnippet = safeStr(lastMsgInThread?.text || msg.lastReplyText || msg.message, "No message content");
+                const latestTime = lastMsgInThread?.timestamp || msg.lastReplyAt || msg.updatedAt || msg.createdAt;
+                const safeDisplayName = safeStr(msg.userName, "Trader") || "Trader";
+                const safeTicketId = safeStr(msg.id, "00000");
 
                 return (
                   <button
@@ -696,6 +770,7 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                     type="button"
                     onClick={() => {
                       setSelectedTicketId(msg.id);
+                      setConfirmDeleteTicketId(null);
                       setMobileViewMode("CHAT");
                     }}
                     className={`w-full text-left p-3 rounded-2xl transition-all border cursor-pointer relative group ${
@@ -708,30 +783,30 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                     <div className="flex items-center justify-between gap-1.5 mb-1.5">
                       <div className="flex items-center gap-2 min-w-0">
                         <div className="h-7 w-7 rounded-full bg-gradient-to-tr from-indigo-600 to-purple-600 text-white flex items-center justify-center text-[11px] font-black shrink-0 shadow-2xs">
-                          {(msg.userName || "U").charAt(0).toUpperCase()}
+                          {safeDisplayName.charAt(0).toUpperCase()}
                         </div>
                         <div className="min-w-0">
                           <span className="text-xs font-black text-slate-900 dark:text-slate-100 truncate block">
-                            {msg.userName || "Trader"}
+                            {safeDisplayName}
                           </span>
                           <span className="text-[10px] text-slate-400 dark:text-slate-500 truncate block font-mono">
-                            {msg.userEmail}
+                            {safeStr(msg.userEmail, "No email")}
                           </span>
                         </div>
                       </div>
 
                       <span className="text-[10px] font-mono text-slate-400 whitespace-nowrap shrink-0">
-                        {new Date(latestTime).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                        {safeFormatTime(latestTime)}
                       </span>
                     </div>
 
                     {/* Subject & ID badge */}
                     <div className="flex items-center gap-1.5 mb-1.5 flex-wrap">
                       <span className="px-2 py-0.5 rounded-md text-[9px] font-black uppercase bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 truncate max-w-[170px]">
-                        {msg.subject || "General Support"}
+                        {safeStr(msg.subject, "General Support") || "General Support"}
                       </span>
                       <span className="text-[9px] font-mono text-slate-400">
-                        #{msg.id.slice(-5)}
+                        #{safeTicketId.slice(-5)}
                       </span>
                     </div>
 
@@ -801,35 +876,37 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                   </button>
 
                   <div className="h-10 w-10 sm:h-11 sm:w-11 rounded-2xl bg-gradient-to-tr from-indigo-600 to-purple-600 text-white flex items-center justify-center font-black text-sm sm:text-base shadow-md shadow-indigo-500/20 shrink-0">
-                    {(activeTicket.userName || "U").charAt(0).toUpperCase()}
+                    {(safeStr(activeTicket.userName, "U") || "U").charAt(0).toUpperCase()}
                   </div>
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <h2 className="text-sm sm:text-base font-black text-slate-900 dark:text-slate-100 truncate">
-                        {activeTicket.userName || "Trader"}
+                        {safeStr(activeTicket.userName, "Trader") || "Trader"}
                       </h2>
-                      <button
-                        type="button"
-                        onClick={() => handleCopy(activeTicket.userId, "User ID")}
-                        className="text-[10px] font-mono font-bold bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:text-indigo-600 px-2 py-0.5 rounded-md flex items-center gap-1 cursor-pointer transition-colors"
-                        title="Click to copy User ID"
-                      >
-                        <span>#{activeTicket.userId.slice(-6)}</span>
-                        {copiedField === "User ID" ? <Check className="h-2.5 w-2.5 text-emerald-500" /> : <Copy className="h-2.5 w-2.5" />}
-                      </button>
+                      {safeStr(activeTicket.userId) && (
+                        <button
+                          type="button"
+                          onClick={() => handleCopy(safeStr(activeTicket.userId), "User ID")}
+                          className="text-[10px] font-mono font-bold bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:text-indigo-600 px-2 py-0.5 rounded-md flex items-center gap-1 cursor-pointer transition-colors"
+                          title="Click to copy User ID"
+                        >
+                          <span>#{safeStr(activeTicket.userId).slice(-6)}</span>
+                          {copiedField === "User ID" ? <Check className="h-2.5 w-2.5 text-emerald-500" /> : <Copy className="h-2.5 w-2.5" />}
+                        </button>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5 flex-wrap">
                       <span className="flex items-center gap-1 truncate max-w-[180px] sm:max-w-[260px] font-mono text-[11px]">
                         <Mail className="h-3 w-3 text-slate-400 shrink-0" />
-                        {activeTicket.userEmail}
+                        {safeStr(activeTicket.userEmail, "No email")}
                       </span>
                       {activeUserProfile && (
                         <>
                           <span>•</span>
                           <span className="flex items-center gap-1 font-bold text-emerald-600 dark:text-emerald-400 text-[11px]">
                             <Wallet className="h-3 w-3" />
-                            ₹{(activeUserProfile.availableBalance ?? activeUserProfile.balance ?? 0).toFixed(2)}
+                            ₹{(Number(activeUserProfile.availableBalance ?? activeUserProfile.balance ?? 0) || 0).toFixed(2)}
                           </span>
                         </>
                       )}
@@ -877,15 +954,34 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                     </button>
                   </div>
 
-                  {/* Delete Button */}
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteTicket(activeTicket.id)}
-                    className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-xl transition-colors cursor-pointer"
-                    title="Delete this ticket"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                  {/* Delete Button with Inline Confirm */}
+                  {confirmDeleteTicketId === activeTicket.id ? (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteTicket(activeTicket.id)}
+                        className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-[10px] font-bold cursor-pointer"
+                      >
+                        Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteTicketId(null)}
+                        className="px-2 py-1 bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-xl text-[10px] font-bold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteTicketId(activeTicket.id)}
+                      className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-xl transition-colors cursor-pointer"
+                      title="Delete this ticket"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -894,11 +990,11 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                 <div className="flex items-center gap-2">
                   <span className="font-extrabold text-indigo-700 dark:text-indigo-300 flex items-center gap-1">
                     <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
-                    Subject: {activeTicket.subject}
+                    Subject: {safeStr(activeTicket.subject, "General Support")}
                   </span>
                 </div>
                 <span className="text-[11px] text-slate-500 font-medium">
-                  Opened {new Date(activeTicket.createdAt).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}
+                  Opened {safeFormatDateTime(activeTicket.createdAt)}
                 </span>
               </div>
 
@@ -907,12 +1003,13 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                 ref={chatScrollContainerRef}
                 className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 space-y-4 bg-slate-100/40 dark:bg-slate-950/20"
               >
-                {activeTicket.thread && activeTicket.thread.length > 0 ? (
-                  activeTicket.thread.map((item: SupportThreadMessage) => {
+                {Array.isArray(activeTicket.thread) && activeTicket.thread.length > 0 ? (
+                  activeTicket.thread.map((item: SupportThreadMessage, idx: number) => {
+                    if (!item || typeof item !== "object") return null;
                     const isUser = item.sender === "USER";
                     return (
                       <div
-                        key={item.id}
+                        key={item.id || `msg_${idx}`}
                         className={`flex flex-col ${isUser ? "items-start pr-6 sm:pr-16" : "items-end pl-6 sm:pl-16"}`}
                       >
                         {/* Sender Label & Timestamp */}
@@ -922,16 +1019,16 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                           {isUser ? (
                             <>
                               <User className="h-3 w-3 text-slate-400" />
-                              <span>{item.senderName || activeTicket.userName || "Trader"}</span>
+                              <span>{safeStr(item.senderName || activeTicket.userName, "Trader")}</span>
                             </>
                           ) : (
                             <>
                               <ShieldCheck className="h-3.5 w-3.5 text-indigo-500" />
-                              <span>{item.senderName || "Support Admin"}</span>
+                              <span>{safeStr(item.senderName, "Support Admin")}</span>
                             </>
                           )}
                           <span className="font-mono font-normal text-slate-400 ml-1">
-                            {new Date(item.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                            {safeFormatTime(item.timestamp)}
                           </span>
                         </div>
 
@@ -943,7 +1040,7 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                               : "bg-gradient-to-r from-indigo-600 to-purple-600 text-white rounded-tr-xs"
                           }`}
                         >
-                          <p className="whitespace-pre-wrap">{item.text}</p>
+                          <p className="whitespace-pre-wrap">{safeStr(item.text)}</p>
                         </div>
                       </div>
                     );
@@ -955,13 +1052,13 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                     <div className="flex flex-col items-start pr-6 sm:pr-16">
                       <div className="flex items-center gap-1.5 mb-1 text-[10px] font-bold text-slate-500">
                         <User className="h-3 w-3 text-slate-400" />
-                        <span>{activeTicket.userName || "Trader"}</span>
+                        <span>{safeStr(activeTicket.userName, "Trader")}</span>
                         <span className="font-mono font-normal text-slate-400 ml-1">
-                          {new Date(activeTicket.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                          {safeFormatTime(activeTicket.createdAt)}
                         </span>
                       </div>
                       <div className="p-3.5 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200/80 dark:border-slate-700/70 rounded-2xl rounded-tl-xs text-xs sm:text-sm font-medium leading-relaxed shadow-xs">
-                        <p className="whitespace-pre-wrap">{activeTicket.message}</p>
+                        <p className="whitespace-pre-wrap">{safeStr(activeTicket.message)}</p>
                       </div>
                     </div>
 
@@ -973,12 +1070,12 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                           <span>Support Admin</span>
                           {activeTicket.repliedAt && (
                             <span className="font-mono font-normal text-slate-400 ml-1">
-                              {new Date(activeTicket.repliedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                              {safeFormatTime(activeTicket.repliedAt)}
                             </span>
                           )}
                         </div>
                         <div className="p-3.5 bg-gradient-to-r from-indigo-600 to-purple-600 text-white rounded-2xl rounded-tr-xs text-xs sm:text-sm font-medium leading-relaxed shadow-xs">
-                          <p className="whitespace-pre-wrap">{activeTicket.adminReply}</p>
+                          <p className="whitespace-pre-wrap">{safeStr(activeTicket.adminReply)}</p>
                         </div>
                       </div>
                     )}
@@ -1168,32 +1265,37 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                 {/* Autocomplete Dropdown */}
                 {isUserDropdownOpen && matchedUsers.length > 0 && (
                   <div className="absolute z-20 top-full mt-1 left-0 right-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl max-h-48 overflow-y-auto p-1.5 space-y-1">
-                    {matchedUsers.map((u) => (
-                      <button
-                        key={u.id}
-                        type="button"
-                        onClick={() => {
-                          setTargetUserId(u.id);
-                          setTargetUserEmail(u.email);
-                          setTargetUserName(u.name || u.email.split("@")[0]);
-                          setUserSearchText(`${u.name || "User"} (${u.email})`);
-                          setIsUserDropdownOpen(false);
-                        }}
-                        className="w-full text-left p-2 hover:bg-purple-50 dark:hover:bg-purple-950/40 rounded-xl transition-all flex items-center justify-between text-xs cursor-pointer"
-                      >
-                        <div className="min-w-0">
-                          <span className="font-bold text-slate-900 dark:text-slate-100 block truncate">
-                            {u.name || "User"}
+                    {matchedUsers.map((u) => {
+                      const safeEmail = safeStr(u.email);
+                      const safeName = safeStr(u.name) || (safeEmail ? safeEmail.split("@")[0] : "User");
+                      const safeUid = safeStr(u.id);
+                      return (
+                        <button
+                          key={safeUid}
+                          type="button"
+                          onClick={() => {
+                            setTargetUserId(safeUid);
+                            setTargetUserEmail(safeEmail);
+                            setTargetUserName(safeName);
+                            setUserSearchText(`${safeName} (${safeEmail})`);
+                            setIsUserDropdownOpen(false);
+                          }}
+                          className="w-full text-left p-2 hover:bg-purple-50 dark:hover:bg-purple-950/40 rounded-xl transition-all flex items-center justify-between text-xs cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-bold text-slate-900 dark:text-slate-100 block truncate">
+                              {safeName}
+                            </span>
+                            <span className="text-[11px] text-slate-500 block truncate">
+                              {safeEmail} • #{safeUid.slice(-6)}
+                            </span>
+                          </div>
+                          <span className="text-[11px] font-bold text-emerald-600 shrink-0">
+                            ₹{(Number(u.availableBalance ?? u.balance ?? 0) || 0).toFixed(0)}
                           </span>
-                          <span className="text-[11px] text-slate-500 block truncate">
-                            {u.email} • #{u.id.slice(-6)}
-                          </span>
-                        </div>
-                        <span className="text-[11px] font-bold text-emerald-600 shrink-0">
-                          ₹{(u.availableBalance ?? u.balance ?? 0).toFixed(0)}
-                        </span>
-                      </button>
-                    ))}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
 
@@ -1203,7 +1305,7 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                     <span className="font-bold text-purple-700 dark:text-purple-300">
                       Selected: {targetUserName} ({targetUserEmail})
                     </span>
-                    <span className="font-mono text-[10px] text-purple-500">ID: #{targetUserId.slice(-6)}</span>
+                    <span className="font-mono text-[10px] text-purple-500">ID: #{safeStr(targetUserId).slice(-6)}</span>
                   </div>
                 )}
               </div>

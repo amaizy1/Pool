@@ -476,7 +476,60 @@ export default function App() {
       });
     }
 
-    // 4. Support Messages: Filter by userId for regular users, or limit(50) for Admin
+    // 4. Support Messages: Filter by userId for regular users, or limit(150) for Admin
+    const parseSupportTimestamp = (val: any): string => {
+      if (!val) return new Date(0).toISOString();
+      if (typeof val === "string") return val;
+      if (typeof val === "number") return new Date(val).toISOString();
+      if (typeof val?.toDate === "function") return val.toDate().toISOString();
+      if (typeof val?.seconds === "number") return new Date(val.seconds * 1000).toISOString();
+      return new Date(0).toISOString();
+    };
+
+    const normalizeSupportDoc = (docSnap: any): SupportMessage | null => {
+      const raw = docSnap.data() as Record<string, any> | undefined;
+      if (!raw || raw.deleted) return null;
+      // Skip corrupted/ghost stub docs (e.g. created by mismatched doc ID updates with only { unreadByAdmin: false })
+      const hasContent = Boolean(raw.message || raw.subject || raw.adminReply || (Array.isArray(raw.thread) && raw.thread.length > 0));
+      const hasOwner = Boolean(raw.userId || raw.userEmail || raw.userName);
+      if (!hasContent && !hasOwner) return null;
+
+      const createdAt = parseSupportTimestamp(raw.createdAt || raw.updatedAt || raw.lastReplyAt);
+      const updatedAt = raw.updatedAt ? parseSupportTimestamp(raw.updatedAt) : undefined;
+      const lastReplyAt = raw.lastReplyAt ? parseSupportTimestamp(raw.lastReplyAt) : undefined;
+      const repliedAt = raw.repliedAt ? parseSupportTimestamp(raw.repliedAt) : undefined;
+
+      const normalizedThread = Array.isArray(raw.thread)
+        ? raw.thread
+            .filter((t: any) => t && typeof t === "object")
+            .map((t: any, idx: number) => ({
+              id: typeof t.id === "string" && t.id ? t.id : `th_${docSnap.id}_${idx}`,
+              sender: t.sender === "ADMIN" ? "ADMIN" : "USER",
+              senderName: typeof t.senderName === "string" ? t.senderName : (t.sender === "ADMIN" ? "Support Admin" : (typeof raw.userName === "string" ? raw.userName : "Trader")),
+              text: typeof t.text === "string" ? t.text : String(t.text ?? ""),
+              timestamp: parseSupportTimestamp(t.timestamp || createdAt)
+            }))
+        : undefined;
+
+      return {
+        ...raw,
+        id: docSnap.id,
+        userId: typeof raw.userId === "string" ? raw.userId : String(raw.userId ?? ""),
+        userEmail: typeof raw.userEmail === "string" ? raw.userEmail : String(raw.userEmail ?? ""),
+        userName: typeof raw.userName === "string" ? raw.userName : String(raw.userName ?? "Trader"),
+        subject: typeof raw.subject === "string" ? raw.subject : String(raw.subject ?? "General Support"),
+        message: typeof raw.message === "string" ? raw.message : String(raw.message ?? ""),
+        adminReply: raw.adminReply !== undefined && raw.adminReply !== null ? String(raw.adminReply) : undefined,
+        lastReplyText: raw.lastReplyText !== undefined && raw.lastReplyText !== null ? String(raw.lastReplyText) : undefined,
+        status: raw.status === "OPEN" || raw.status === "IN_PROGRESS" || raw.status === "RESOLVED" ? raw.status : "OPEN",
+        createdAt,
+        updatedAt,
+        lastReplyAt,
+        repliedAt,
+        thread: normalizedThread
+      } as SupportMessage;
+    };
+
     if (selectedUserId && !isAdminActive) {
       const supportQuery = query(
         collection(db, "support_messages"),
@@ -486,14 +539,14 @@ export default function App() {
       unsubscribeSupport = onSnapshot(supportQuery, (snapshot) => {
         const msgsList: SupportMessage[] = [];
         snapshot.forEach((docSnap) => {
-          const data = docSnap.data() as SupportMessage & { deleted?: boolean };
-          if (!data.deleted) {
-            msgsList.push(data);
+          const normalized = normalizeSupportDoc(docSnap);
+          if (normalized) {
+            msgsList.push(normalized);
           }
         });
         msgsList.sort((a, b) => {
-          const timeA = new Date(a.updatedAt || a.lastReplyAt || a.createdAt || 0).getTime();
-          const timeB = new Date(b.updatedAt || b.lastReplyAt || b.createdAt || 0).getTime();
+          const timeA = new Date(a.updatedAt || a.lastReplyAt || a.createdAt || 0).getTime() || 0;
+          const timeB = new Date(b.updatedAt || b.lastReplyAt || b.createdAt || 0).getTime() || 0;
           return timeB - timeA;
         });
         setSupportMessages(msgsList);
@@ -508,14 +561,14 @@ export default function App() {
       unsubscribeSupport = onSnapshot(adminSupportQuery, (snapshot) => {
         const msgsList: SupportMessage[] = [];
         snapshot.forEach((docSnap) => {
-          const data = docSnap.data() as SupportMessage & { deleted?: boolean };
-          if (!data.deleted) {
-            msgsList.push(data);
+          const normalized = normalizeSupportDoc(docSnap);
+          if (normalized) {
+            msgsList.push(normalized);
           }
         });
         msgsList.sort((a, b) => {
-          const timeA = new Date(a.updatedAt || a.lastReplyAt || a.createdAt || 0).getTime();
-          const timeB = new Date(b.updatedAt || b.lastReplyAt || b.createdAt || 0).getTime();
+          const timeA = new Date(a.updatedAt || a.lastReplyAt || a.createdAt || 0).getTime() || 0;
+          const timeB = new Date(b.updatedAt || b.lastReplyAt || b.createdAt || 0).getTime() || 0;
           return timeB - timeA;
         });
         setSupportMessages(msgsList);
