@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { WalletTransaction, AdminUserAccount, StaffPermission } from "../../../types";
 import { 
-  ClipboardList, Check, X, Search, ArrowUpRight, ArrowDownLeft, ImageIcon, Copy
+  ClipboardList, Check, X, Search, ArrowUpRight, ArrowDownLeft, ImageIcon, Copy, ChevronDown
 } from "lucide-react";
 import { approveWalletRequest, rejectWalletRequest } from "../../../firebaseService";
 
@@ -12,6 +12,125 @@ interface ApprovalsTabProps {
   currentAdminAccount?: AdminUserAccount | null;
   isPrivilegedAdmin?: boolean;
 }
+
+interface ParsedDetailItem {
+  label: string;
+  value: string;
+  isNote?: boolean;
+}
+
+const KNOWN_FIELD_LABELS: Record<string, string> = {
+  upi_id: "UPI ID / VPA Address",
+  account_holder: "Account Holder Name",
+  bank_account: "Bank Account Number",
+  bank_ifsc: "Bank Name & IFSC Code",
+  gpay_phonepe: "Google Pay / PhonePe Mobile",
+  usdt_trc20: "USDT (TRC20) Address",
+  usdt_bep20: "USDT (BEP20 / ERC20) Address",
+  paypal: "PayPal Email / ID",
+};
+
+const formatRawKeyLabel = (rawKey: string): string => {
+  const normalized = rawKey.trim().toLowerCase();
+  if (KNOWN_FIELD_LABELS[normalized]) return KNOWN_FIELD_LABELS[normalized];
+  return rawKey
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+};
+
+const parseTransactionDetails = (tx: WalletTransaction): {
+  methodLabel: string | null;
+  items: ParsedDetailItem[];
+  note: string | null;
+  copyAllText: string;
+} => {
+  const methodLabel = (tx.depositMethod || tx.paymentMethod || "").trim() || null;
+  const items: ParsedDetailItem[] = [];
+  let note: string | null = null;
+
+  const rawDetails = (tx.txDetails || "").trim();
+
+  if (rawDetails) {
+    const segments = rawDetails.split(/\s*\|\s*/).map((s) => s.trim()).filter(Boolean);
+    const parsedPairs: ParsedDetailItem[] = [];
+
+    for (const seg of segments) {
+      const match = seg.match(/^([^:]{2,64}):\s*(.+)$/);
+      if (match) {
+        const label = match[1].trim();
+        const value = match[2].trim();
+        if (value) {
+          parsedPairs.push({
+            label,
+            value,
+            isNote: /^notes?$/i.test(label) || /^comments?$/i.test(label),
+          });
+        }
+      }
+    }
+
+    const isStructured =
+      parsedPairs.length > 0 &&
+      (segments.length > 1 || tx.type === "WITHDRAWAL" || parsedPairs.length === segments.length);
+
+    if (isStructured) {
+      for (const pair of parsedPairs) {
+        if (pair.isNote) {
+          note = note ? `${note} — ${pair.value}` : pair.value;
+        } else {
+          items.push(pair);
+        }
+      }
+    } else {
+      items.push({
+        label: tx.type === "DEPOSIT" ? "UTR / Reference ID" : "Payout Details",
+        value: rawDetails,
+      });
+    }
+  } else if (tx.withdrawalData && Object.keys(tx.withdrawalData).length > 0) {
+    for (const [k, v] of Object.entries(tx.withdrawalData)) {
+      const val = String(v ?? "").trim();
+      if (!val) continue;
+      const label = formatRawKeyLabel(k);
+      if (/^notes?$/i.test(label)) {
+        note = note ? `${note} — ${val}` : val;
+      } else {
+        items.push({ label, value: val });
+      }
+    }
+  }
+
+  if (tx.referenceId && tx.referenceId.trim() && tx.referenceId.trim() !== rawDetails) {
+    const refAlreadyPresent = items.some((it) => it.value === tx.referenceId?.trim());
+    if (!refAlreadyPresent) {
+      items.push({ label: "Reference ID", value: tx.referenceId.trim() });
+    }
+  }
+
+  const accNum = (tx as any).accountNumber ? String((tx as any).accountNumber).trim() : "";
+  if (accNum && !items.some((it) => it.value === accNum)) {
+    items.push({ label: "Account Number", value: accNum });
+  }
+
+  const desc = (tx as any).description ? String((tx as any).description).trim() : "";
+  if (items.length === 0 && !note && desc) {
+    items.push({ label: "Description", value: desc });
+  }
+
+  const copyLines: string[] = [];
+  if (methodLabel) copyLines.push(`Method: ${methodLabel}`);
+  items.forEach((it) => copyLines.push(`${it.label}: ${it.value}`));
+  if (note) copyLines.push(`Note: ${note}`);
+
+  return {
+    methodLabel,
+    items,
+    note,
+    copyAllText: copyLines.join("\n") || rawDetails,
+  };
+};
 
 export const ApprovalsTab: React.FC<ApprovalsTabProps> = ({
   walletTransactions,
@@ -24,7 +143,12 @@ export const ApprovalsTab: React.FC<ApprovalsTabProps> = ({
   const [filterStatus, setFilterStatus] = useState<string>("PENDING");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedProof, setSelectedProof] = useState<string | null>(null);
-  const [copiedTxId, setCopiedTxId] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [expandedTxIds, setExpandedTxIds] = useState<Record<string, boolean>>({});
+
+  const toggleExpandDetails = (txId: string) => {
+    setExpandedTxIds((prev) => ({ ...prev, [txId]: !prev[txId] }));
+  };
 
   const hasFullAccess =
     isPrivilegedAdmin ||
@@ -48,11 +172,11 @@ export const ApprovalsTab: React.FC<ApprovalsTabProps> = ({
     return false;
   };
 
-  const handleCopyDetails = (txId: string, text: string) => {
+  const handleCopyValue = (key: string, text: string) => {
     try {
       navigator.clipboard?.writeText(text);
-      setCopiedTxId(txId);
-      setTimeout(() => setCopiedTxId((prev) => (prev === txId ? null : prev)), 1500);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
     } catch (_) {}
   };
 
@@ -166,7 +290,7 @@ export const ApprovalsTab: React.FC<ApprovalsTabProps> = ({
                   <th className="p-3">Type</th>
                   <th className="p-3">User</th>
                   <th className="p-3">Amount</th>
-                  <th className="p-3 min-w-[220px]">Details</th>
+                  <th className="p-3 min-w-[270px]">Details</th>
                   <th className="p-3">Date</th>
                   <th className="p-3">Status</th>
                   <th className="p-3">Proof</th>
@@ -200,64 +324,149 @@ export const ApprovalsTab: React.FC<ApprovalsTabProps> = ({
                       <td className="p-3 font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
                         ₹{tx.amount.toLocaleString()}
                       </td>
-                      <td className="p-3 min-w-[220px] max-w-[320px]">
-                        <div className="space-y-1.5">
-                          {(tx.depositMethod || tx.paymentMethod) && (
-                            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-bold">
-                              <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 shrink-0" />
-                              <span className="text-slate-500 dark:text-slate-400 uppercase tracking-wider text-[9px]">
-                                Method:
-                              </span>
-                              <span className="text-indigo-700 dark:text-indigo-300">
-                                {tx.depositMethod || tx.paymentMethod}
-                              </span>
-                            </div>
-                          )}
+                      <td className="p-3 min-w-[270px] max-w-[380px] align-top">
+                        {(() => {
+                          const { methodLabel, items, note, copyAllText } = parseTransactionDetails(tx);
+                          const hasContent = Boolean(methodLabel) || items.length > 0 || Boolean(note);
 
-                          {tx.txDetails ? (
-                            <div className="space-y-1">
-                              <div className="inline-flex items-center gap-1.5 max-w-full bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/80 dark:border-indigo-700/60 rounded-xl px-2.5 py-1.5">
-                                <span className="font-mono font-semibold text-[11px] text-indigo-700 dark:text-indigo-200 leading-snug break-words select-all">
-                                  {tx.txDetails}
-                                </span>
+                          if (!hasContent) {
+                            return (
+                              <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                                No details provided
+                              </span>
+                            );
+                          }
+
+                          const copyAllKey = `${tx.id}:all`;
+                          const totalRowsCount = items.length + (note ? 1 : 0);
+                          const isCollapsible = totalRowsCount > 2;
+                          const isExpanded = !isCollapsible || Boolean(expandedTxIds[tx.id]);
+                          const visibleItems = isExpanded ? items : items.slice(0, 1);
+                          const hiddenCount = totalRowsCount - visibleItems.length;
+                          const showHeader = Boolean(methodLabel) || items.length > 1;
+
+                          return (
+                            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/60 overflow-hidden">
+                              {showHeader && (
+                                <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-200/80 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900/90">
+                                  <div className="flex items-center gap-1.5 min-w-0 text-[11px]">
+                                    {methodLabel ? (
+                                      <>
+                                        <span className="text-slate-500 dark:text-slate-400 shrink-0">Method</span>
+                                        <span aria-hidden="true" className="text-slate-400 dark:text-slate-600">·</span>
+                                        <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                                          {methodLabel}
+                                        </span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <span className="font-semibold text-slate-700 dark:text-slate-200 shrink-0">
+                                          {tx.type === "WITHDRAWAL" ? "Payout Details" : "Payment Details"}
+                                        </span>
+                                        {isCollapsible && (
+                                          <>
+                                            <span aria-hidden="true" className="text-slate-400 dark:text-slate-600">·</span>
+                                            <span className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                                              {totalRowsCount} fields
+                                            </span>
+                                          </>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
+                                  {items.length > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyValue(copyAllKey, copyAllText)}
+                                      title="Copy all details"
+                                      className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                                    >
+                                      {copiedKey === copyAllKey ? (
+                                        <>
+                                          <Check className="h-3 w-3 text-emerald-500" />
+                                          <span className="text-emerald-600 dark:text-emerald-400">Copied</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="h-3 w-3" />
+                                          <span>Copy all</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+
+                              {visibleItems.length > 0 && (
+                                <dl className="divide-y divide-slate-200/70 dark:divide-slate-800/80">
+                                  {visibleItems.map((item, idx) => {
+                                    const itemKey = `${tx.id}:${idx}`;
+                                    const isCopied = copiedKey === itemKey;
+                                    return (
+                                      <div
+                                        key={`${item.label}-${idx}`}
+                                        className="flex items-center justify-between gap-2.5 px-3 py-2 hover:bg-slate-100/60 dark:hover:bg-slate-900/50 transition-colors"
+                                      >
+                                        <div className="min-w-0 flex-1">
+                                          <dt className="text-[10px] font-medium text-slate-500 dark:text-slate-400 leading-tight">
+                                            {item.label}
+                                          </dt>
+                                          <dd className="mt-0.5 font-mono tabular-nums text-[12px] font-semibold text-slate-900 dark:text-slate-100 break-all leading-snug select-all">
+                                            {item.value}
+                                          </dd>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleCopyValue(itemKey, item.value)}
+                                          title={`Copy ${item.label}`}
+                                          aria-label={`Copy ${item.label}`}
+                                          className="p-1.5 rounded-lg text-slate-400 dark:text-slate-500 hover:text-slate-800 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+                                        >
+                                          {isCopied ? (
+                                            <Check className="h-3.5 w-3.5 text-emerald-500" />
+                                          ) : (
+                                            <Copy className="h-3.5 w-3.5" />
+                                          )}
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                </dl>
+                              )}
+
+                              {note && isExpanded && (
+                                <div className="px-3 py-2 border-t border-slate-200/70 dark:border-slate-800/80 bg-slate-100/50 dark:bg-slate-900/60">
+                                  <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400 leading-tight">
+                                    Note
+                                  </div>
+                                  <p className="mt-0.5 text-[11px] text-slate-700 dark:text-slate-300 leading-relaxed break-words">
+                                    {note}
+                                  </p>
+                                </div>
+                              )}
+
+                              {isCollapsible && (
                                 <button
                                   type="button"
-                                  onClick={() => handleCopyDetails(tx.id, tx.txDetails || "")}
-                                  title="Copy Transaction Details"
-                                  className="p-1 shrink-0 rounded-lg bg-white/80 dark:bg-slate-800/90 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 text-slate-500 dark:text-slate-300 cursor-pointer transition-colors"
+                                  onClick={() => toggleExpandDetails(tx.id)}
+                                  aria-expanded={isExpanded}
+                                  className="w-full flex items-center justify-between gap-2 px-3 py-2 border-t border-slate-200/80 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/80 hover:bg-slate-200/70 dark:hover:bg-slate-800/80 text-[11px] font-medium text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
                                 >
-                                  {copiedTxId === tx.id ? (
-                                    <Check className="h-3.5 w-3.5 text-emerald-500" />
-                                  ) : (
-                                    <Copy className="h-3.5 w-3.5" />
-                                  )}
+                                  <span className="whitespace-nowrap">
+                                    {isExpanded
+                                      ? "Hide extra details"
+                                      : `Show ${hiddenCount} more ${hiddenCount === 1 ? "detail" : "details"}`}
+                                  </span>
+                                  <ChevronDown
+                                    className={`h-3.5 w-3.5 text-slate-400 dark:text-slate-400 transition-transform duration-150 shrink-0 ${
+                                      isExpanded ? "rotate-180" : ""
+                                    }`}
+                                  />
                                 </button>
-                              </div>
-                              {tx.referenceId && tx.referenceId !== tx.txDetails && (
-                                <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono whitespace-nowrap">
-                                  Ref: {tx.referenceId}
-                                </div>
                               )}
                             </div>
-                          ) : tx.withdrawalData && Object.keys(tx.withdrawalData).length > 0 ? (
-                            <div className="space-y-1 text-[11px] bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60 rounded-xl px-2.5 py-1.5">
-                              {Object.entries(tx.withdrawalData).map(([k, v]) => (
-                                <div key={k} className="text-slate-800 dark:text-slate-200 break-words leading-snug">
-                                  <span className="font-semibold text-slate-500 dark:text-slate-400">{k}:</span> {v}
-                                </div>
-                              ))}
-                            </div>
-                          ) : (
-                            <div>
-                              <div className="font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                                {tx.referenceId || tx.depositMethod || tx.paymentMethod || (tx as any).description || "No Details"}
-                              </div>
-                              {(tx as any).accountNumber && (
-                                <div className="text-[10px] text-slate-500 whitespace-nowrap">Acc: {(tx as any).accountNumber}</div>
-                              )}
-                            </div>
-                          )}
-                        </div>
+                          );
+                        })()}
                       </td>
                       <td className="p-3 text-[11px] text-slate-500">
                         {tx.createdAt ? new Date(tx.createdAt).toLocaleString() : "-"}
