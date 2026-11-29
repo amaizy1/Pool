@@ -31,11 +31,21 @@ try {
   console.warn("Notice reading firebase-applet-config.json in server.ts:", err);
 }
 
+// Guard against transient network/WS errors crashing the dev server
+process.on("unhandledRejection", (reason) => {
+  console.warn("[Server] Unhandled rejection:", reason);
+});
+process.on("uncaughtException", (err) => {
+  console.error("[Server] Uncaught exception:", err);
+});
+
 // Initialize Express + HTTP Server + Central Market WebSocket Server (/ws/market)
 const app = express();
 const httpServer = http.createServer(app);
 const marketWss = new WebSocketServer({ noServer: true });
-const PORT = Number(process.env.PORT) || 3000;
+const cliPortIdx = process.argv.indexOf("--port");
+const cliPort = cliPortIdx !== -1 ? Number(process.argv[cliPortIdx + 1]) : NaN;
+const PORT = (Number.isFinite(cliPort) && cliPort > 0) ? cliPort : (Number(process.env.PORT) || 3000);
 
 app.use(express.json());
 
@@ -63,7 +73,9 @@ app.get("/health", (req, res) => {
 });
 
 const firebaseApp = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
-const db = getFirestore(firebaseApp);
+const db = firebaseConfig?.firestoreDatabaseId
+  ? getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId)
+  : getFirestore(firebaseApp);
 
 // =========================================================================
 // 1. SERVER-SIDE LIVE MARKET PRICE CACHE (Binance WS, Deriv WS, Yahoo/Gold API)
@@ -755,10 +767,7 @@ function startServerDerivWS() {
   }
 }
 
-// Start price feeds on server launch
-startServerBinanceWS();
-startServerTradingViewWS();
-startServerDerivWS();
+// Price feeds are started immediately after httpServer.listen() binds the port (see startServer)
 
 // =========================================================================
 // 2. 24/7 SERVER-SIDE AUTHORITATIVE TRADE AUTO-SETTLER (ANTI-OFFLINE EXPLOIT)
@@ -1554,7 +1563,7 @@ function saveServerCandleStoreToDisk(force = false) {
   } catch (_) {}
 }
 
-loadServerCandleStoreFromDisk();
+// Disk candle cache is restored right after httpServer.listen() binds the port (see startServer)
 
 function mergeIntoServerCandleStore(
   cacheKey: string,
@@ -2584,8 +2593,13 @@ marketWss.on("connection", (ws: WebSocket) => {
 // Vite middleware for development vs static serve for production
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
+    const disableHmr = process.env.DISABLE_HMR === "true";
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: !disableHmr,
+        watch: disableHmr ? null : undefined
+      },
       appType: "spa"
     });
     app.use(vite.middlewares);
@@ -2599,6 +2613,14 @@ async function startServer() {
 
   httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`Full-Stack Express + Central WS (/ws/market) server running on http://0.0.0.0:${PORT}`);
+
+    // Start disk restore & live market WebSocket feeds right after port is bound so startup never blocks
+    setImmediate(() => {
+      loadServerCandleStoreFromDisk();
+      startServerBinanceWS();
+      startServerTradingViewWS();
+      startServerDerivWS();
+    });
 
     // Pre-warm Central Memory Register with authentic historical candles for top pairs
     setTimeout(async () => {
@@ -2637,8 +2659,11 @@ async function startServer() {
       }
       saveServerCandleStoreToDisk(true);
       console.log(`[Central Memory Register] Pre-warmed top pairs. Active stores: ${serverCandleStore.size}`);
-    }, 200);
+    }, 3000);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error("[Server] Fatal error during startServer:", err);
+  process.exit(1);
+});
