@@ -2,7 +2,7 @@
 import React, { useState, useEffect } from "react";
 import { 
   AdminConfig, TradePool, WalletTransaction, UserProfile, SupportMessage, 
-  PaymentDetails, PaymentGateway, SoloTradingConfig, AdminUserAccount, WalletLimits,
+  PaymentDetails, PaymentGateway, AlternativePaymentOption, SoloTradingConfig, AdminUserAccount, WalletLimits,
   AdminAuditLog, SoloTrade 
 } from "../../types";
 import { MarketDebugPanel } from "../MarketDebugPanel";
@@ -44,6 +44,7 @@ export interface AdminPanelProps {
   paymentDetails?: PaymentDetails;
   paymentGateways?: PaymentGateway[];
   paymentNote?: string;
+  alternativePaymentOptions?: AlternativePaymentOption[];
   depositProcessingTime?: string;
   withdrawalProcessingTime?: string;
   soloConfig?: SoloTradingConfig;
@@ -77,6 +78,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   paymentDetails = DEFAULT_PAYMENT_DETAILS,
   paymentGateways = [],
   paymentNote = DEFAULT_PAYMENT_NOTE,
+  alternativePaymentOptions = [],
   depositProcessingTime = DEFAULT_DEPOSIT_PROCESSING_TIME,
   withdrawalProcessingTime = DEFAULT_WITHDRAWAL_PROCESSING_TIME,
   currentUserId,
@@ -265,6 +267,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             paymentDetails={paymentDetails}
             paymentGateways={paymentGateways}
             paymentNote={paymentNote}
+            alternativePaymentOptions={alternativePaymentOptions}
             depositProcessingTime={depositProcessingTime}
             withdrawalProcessingTime={withdrawalProcessingTime}
             onTriggerNotification={onTriggerNotification}

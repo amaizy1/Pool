@@ -1,10 +1,10 @@
 import React, { useState, useEffect } from "react";
-import { AdminConfig, PaymentDetails, PaymentGateway } from "../../../types";
+import { AdminConfig, PaymentDetails, PaymentGateway, AlternativePaymentOption, AlternativePaymentIconType } from "../../../types";
 import { 
   Sliders, Save, Clock, Key, Lock, Eye, EyeOff, ShieldCheck, 
   ShieldAlert, CheckCircle2, RefreshCw, KeyRound, Sparkles,
   Type, Globe, FileText, RotateCcw, Check, LayoutTemplate,
-  CreditCard, Plus, Pencil, Trash2, QrCode, Building2, Info, X, Upload
+  CreditCard, Plus, Pencil, Trash2, QrCode, Building2, Info, X, Upload, Zap
 } from "lucide-react";
 import { 
   saveProcessingTimes, 
@@ -18,10 +18,12 @@ import {
   addPaymentGateway,
   deletePaymentGateway,
   savePaymentNote,
+  saveAlternativePaymentOptions,
   DEFAULT_BRANDING_SETTINGS,
   DEFAULT_FOOTER_TEXT,
   BrandingSettings
 } from "../../../firebaseService";
+import { PaymentMethodAvatar, ALT_PAYMENT_PRESETS, ALT_ICON_OPTIONS } from "../../PaymentMethodAvatar";
 
 interface ConfigTabProps {
   config: AdminConfig;
@@ -29,6 +31,7 @@ interface ConfigTabProps {
   paymentDetails: PaymentDetails;
   paymentGateways: PaymentGateway[];
   paymentNote?: string;
+  alternativePaymentOptions?: AlternativePaymentOption[];
   depositProcessingTime?: string;
   withdrawalProcessingTime?: string;
   onTriggerNotification?: (message: string, type: "success" | "info" | "error") => void;
@@ -41,6 +44,7 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
   paymentDetails,
   paymentGateways,
   paymentNote = "",
+  alternativePaymentOptions = [],
   depositProcessingTime = "10-30 minutes",
   withdrawalProcessingTime = "1-2 hours",
   onTriggerNotification,
@@ -86,9 +90,21 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
   const [isSavingGateway, setIsSavingGateway] = useState(false);
   const [confirmDeleteGwId, setConfirmDeleteGwId] = useState<string | null>(null);
 
-  // Global Deposit Note & Alternative Payment Option State
+  // Global Deposit Note & Multiple Alternative Payment Options State
   const [noteDraft, setNoteDraft] = useState(paymentNote);
   const [isSavingNote, setIsSavingNote] = useState(false);
+
+  const [activeAltForm, setActiveAltForm] = useState<string | null>(null); // null | "new" | opt.id
+  const [altTitle, setAltTitle] = useState("");
+  const [altIconType, setAltIconType] = useState<AlternativePaymentIconType>("upi");
+  const [altSpeedText, setAltSpeedText] = useState("Instant");
+  const [altMinAmountText, setAltMinAmountText] = useState("from ₹500");
+  const [altBadge, setAltBadge] = useState("");
+  const [altPaymentAddress, setAltPaymentAddress] = useState("");
+  const [altNote, setAltNote] = useState("");
+  const [altIsActive, setAltIsActive] = useState(true);
+  const [isSavingAlt, setIsSavingAlt] = useState(false);
+  const [confirmDeleteAltId, setConfirmDeleteAltId] = useState<string | null>(null);
 
   useEffect(() => {
     setNoteDraft(paymentNote);
@@ -281,6 +297,128 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
       onTriggerNotification?.(err.message || "Failed to clear deposit note", "error");
     } finally {
       setIsSavingNote(false);
+    }
+  };
+
+  // Multiple Alternative Payment Options CRUD
+  const resetAltForm = () => {
+    setActiveAltForm(null);
+    setAltTitle("");
+    setAltIconType("upi");
+    setAltSpeedText("Instant");
+    setAltMinAmountText("from ₹500");
+    setAltBadge("");
+    setAltPaymentAddress("");
+    setAltNote("");
+    setAltIsActive(true);
+  };
+
+  const openAddAltForm = () => {
+    setConfirmDeleteAltId(null);
+    setActiveAltForm("new");
+    setAltTitle("");
+    setAltIconType("upi");
+    setAltSpeedText("Instant");
+    setAltMinAmountText("from ₹500");
+    setAltBadge("");
+    setAltPaymentAddress("");
+    setAltNote("");
+    setAltIsActive(true);
+  };
+
+  const openEditAltForm = (opt: AlternativePaymentOption) => {
+    setConfirmDeleteAltId(null);
+    setActiveAltForm(opt.id);
+    setAltTitle(opt.title || "");
+    setAltIconType(opt.iconType || "upi");
+    setAltSpeedText(opt.speedText || "Instant");
+    setAltMinAmountText(opt.minAmountText || "");
+    setAltBadge(opt.badge || "");
+    setAltPaymentAddress(opt.paymentAddress || "");
+    setAltNote(opt.note || "");
+    setAltIsActive(opt.isActive !== false);
+  };
+
+  const applyAltPreset = (preset: {
+    title: string;
+    iconType: AlternativePaymentIconType;
+    speedText: string;
+    minAmountText: string;
+    badge?: string;
+  }) => {
+    setAltTitle(preset.title);
+    setAltIconType(preset.iconType);
+    setAltSpeedText(preset.speedText);
+    setAltMinAmountText(preset.minAmountText);
+    setAltBadge(preset.badge || "");
+  };
+
+  const handleSaveAltOption = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!altTitle.trim()) {
+      onTriggerNotification?.("Please enter a method name (e.g. PhonePe by UPI, Binance Pay).", "error");
+      return;
+    }
+
+    try {
+      setIsSavingAlt(true);
+      const payload: AlternativePaymentOption = {
+        id: activeAltForm === "new" ? `alt_${Date.now()}_${Math.floor(Math.random() * 1000)}` : (activeAltForm as string),
+        title: altTitle.trim(),
+        iconType: altIconType,
+        speedText: altSpeedText.trim() || "Instant",
+        minAmountText: altMinAmountText.trim(),
+        badge: altBadge.trim(),
+        paymentAddress: altPaymentAddress.trim(),
+        note: altNote.trim(),
+        isActive: altIsActive,
+      };
+
+      const nextList =
+        activeAltForm === "new"
+          ? [...alternativePaymentOptions, payload]
+          : alternativePaymentOptions.map((item) => (item.id === activeAltForm ? payload : item));
+
+      await saveAlternativePaymentOptions(nextList);
+      resetAltForm();
+      onTriggerNotification?.(
+        activeAltForm === "new"
+          ? `Alternative option "${payload.title}" added! Users can now select it on Deposit.`
+          : `Alternative option "${payload.title}" updated!`,
+        "success"
+      );
+    } catch (err: any) {
+      onTriggerNotification?.(err.message || "Failed to save alternative payment option", "error");
+    } finally {
+      setIsSavingAlt(false);
+    }
+  };
+
+  const handleToggleAltActive = async (opt: AlternativePaymentOption) => {
+    try {
+      const nextActive = opt.isActive === false;
+      const nextList = alternativePaymentOptions.map((item) =>
+        item.id === opt.id ? { ...item, isActive: nextActive } : item
+      );
+      await saveAlternativePaymentOptions(nextList);
+      onTriggerNotification?.(
+        `"${opt.title}" ${nextActive ? "activated" : "hidden"} on user deposit screen.`,
+        "info"
+      );
+    } catch (err: any) {
+      onTriggerNotification?.(err.message || "Failed to update option status", "error");
+    }
+  };
+
+  const handleDeleteAltOption = async (opt: AlternativePaymentOption) => {
+    try {
+      const nextList = alternativePaymentOptions.filter((item) => item.id !== opt.id);
+      await saveAlternativePaymentOptions(nextList);
+      if (activeAltForm === opt.id) resetAltForm();
+      setConfirmDeleteAltId(null);
+      onTriggerNotification?.(`Alternative option "${opt.title}" deleted.`, "info");
+    } catch (err: any) {
+      onTriggerNotification?.(err.message || "Failed to delete alternative option", "error");
     }
   };
 
@@ -977,55 +1115,391 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
           })}
         </div>
 
-        {/* GLOBAL DEPOSIT NOTE & ALTERNATIVE PAYMENT OPTION FOR USERS */}
-        <form
-          onSubmit={handleSavePaymentNote}
-          className="p-5 bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/50 rounded-2xl space-y-3"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Info className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
-              <h4 className="text-sm font-bold text-amber-900 dark:text-amber-200">
-                User Deposit Note & Alternative Payment Option
-              </h4>
+        {/* MULTIPLE ALTERNATIVE PAYMENT OPTIONS & THEME-BASED DEPOSIT NOTE */}
+        <div className="p-5 bg-slate-50/80 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-2xl space-y-5">
+          {/* Header */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200/80 dark:border-slate-800">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 rounded-xl border border-indigo-100 dark:border-indigo-900/50">
+                <CreditCard className="h-4 w-4" />
+              </div>
+              <div>
+                <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-2">
+                  <span>Alternative Payment Options (Multiple)</span>
+                  <span className="px-2 py-0.5 bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 rounded-full text-[10px] font-extrabold uppercase">
+                    {alternativePaymentOptions.filter((o) => o.isActive !== false).length} Active
+                  </span>
+                </h4>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Add multiple selectable deposit options (UPI, UPI QR, Paytm, PhonePe, Google Pay, Binance Pay, Bybit Pay, etc.). User selects one before depositing so Admin sees the exact method used.
+                </p>
+              </div>
             </div>
-            <span className="px-2 py-0.5 bg-amber-200/70 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 rounded-full text-[10px] font-extrabold uppercase">
-              Visible on User Deposit Screen
-            </span>
+
+            {activeAltForm === null && (
+              <button
+                type="button"
+                onClick={openAddAltForm}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-xs cursor-pointer transition-colors"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add Alternative Option</span>
+              </button>
+            )}
           </div>
 
-          <p className="text-xs text-amber-800/90 dark:text-amber-300/80">
-            Yaha alternative UPI ID, backup bank details, WhatsApp/Telegram deposit support, ya koi bhi special note likhein. User is note ko 1-click me copy karke alternative option par deposit kar sakta hai.
-          </p>
-
-          <textarea
-            rows={4}
-            value={noteDraft}
-            onChange={(e) => setNoteDraft(e.target.value)}
-            placeholder={`Example:\nAlternative UPI (agar upar wala UPI kaam na kare): backup@ybl\nName: Official Pool Support\nNote: Payment karne ke baad 12-digit UTR / Reference number zaroor submit karein.`}
-            className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-amber-300/80 dark:border-amber-800 rounded-xl text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-amber-500 resize-y leading-relaxed"
-          />
-
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={handleClearPaymentNote}
-              disabled={isSavingNote || !noteDraft.trim()}
-              className="px-3.5 py-2 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-100/60 dark:hover:bg-amber-950/60 disabled:opacity-50 rounded-xl text-xs font-bold cursor-pointer"
+          {/* Add / Edit Alternative Option Form */}
+          {activeAltForm !== null && (
+            <form
+              onSubmit={handleSaveAltOption}
+              className="p-4 bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-900/60 rounded-2xl space-y-4 shadow-xs"
             >
-              Clear Note
-            </button>
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+                <span className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+                  {activeAltForm === "new" ? "Add New Alternative Payment Option" : "Edit Alternative Payment Option"}
+                </span>
+                <button
+                  type="button"
+                  onClick={resetAltForm}
+                  className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
 
-            <button
-              type="submit"
-              disabled={isSavingNote}
-              className="inline-flex items-center gap-1.5 px-5 py-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-sm cursor-pointer"
-            >
-              <Save className="h-3.5 w-3.5" />
-              <span>{isSavingNote ? "Saving Note..." : "Save Alternative Deposit Note"}</span>
-            </button>
-          </div>
-        </form>
+              {/* Quick Fill Presets */}
+              {activeAltForm === "new" && (
+                <div className="space-y-1.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Quick Presets (1-Click Fill):
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {ALT_PAYMENT_PRESETS.map((preset) => (
+                      <button
+                        key={preset.title}
+                        type="button"
+                        onClick={() => applyAltPreset(preset)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                          altTitle === preset.title
+                            ? "bg-indigo-600 text-white border-indigo-600"
+                            : "bg-slate-50 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400"
+                        }`}
+                      >
+                        {preset.title}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 mb-1">
+                    Method Name *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={altTitle}
+                    onChange={(e) => setAltTitle(e.target.value)}
+                    placeholder="e.g. PhonePe by UPI, Binance Pay"
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 mb-1">
+                    Icon Style
+                  </label>
+                  <select
+                    value={altIconType}
+                    onChange={(e) => setAltIconType(e.target.value as AlternativePaymentIconType)}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                  >
+                    {ALT_ICON_OPTIONS.map((ic) => (
+                      <option key={ic.value} value={ic.value}>
+                        {ic.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 mb-1">
+                    Speed / Timing
+                  </label>
+                  <input
+                    type="text"
+                    value={altSpeedText}
+                    onChange={(e) => setAltSpeedText(e.target.value)}
+                    placeholder="e.g. Instant, 3 min, 4 min"
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 mb-1">
+                    Min Amount Label
+                  </label>
+                  <input
+                    type="text"
+                    value={altMinAmountText}
+                    onChange={(e) => setAltMinAmountText(e.target.value)}
+                    placeholder="e.g. from ₹700"
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 mb-1">
+                    Badge Pill (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={altBadge}
+                    onChange={(e) => setAltBadge(e.target.value)}
+                    placeholder="e.g. Fast, Popular, Payback 5%"
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 mb-1">
+                    UPI ID / Pay ID / Wallet Address
+                  </label>
+                  <input
+                    type="text"
+                    value={altPaymentAddress}
+                    onChange={(e) => setAltPaymentAddress(e.target.value)}
+                    placeholder="e.g. backup@ybl or Binance Pay ID"
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 mb-1">
+                  Instructions / Note for This Option
+                </label>
+                <textarea
+                  rows={2}
+                  value={altNote}
+                  onChange={(e) => setAltNote(e.target.value)}
+                  placeholder="e.g. Send payment to above ID and paste your 12-digit UTR / Order ID below."
+                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500 resize-y"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={altIsActive}
+                    onChange={(e) => setAltIsActive(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <span>Active (Visible to Users)</span>
+                </label>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={resetAltForm}
+                    className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingAlt}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-xs cursor-pointer"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    <span>{isSavingAlt ? "Saving..." : activeAltForm === "new" ? "Add Option" : "Save Changes"}</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
+          {/* List of Configured Alternative Options */}
+          {alternativePaymentOptions.length === 0 ? (
+            <div className="p-4 bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 rounded-2xl text-center space-y-2">
+              <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                No multiple alternative payment options added yet.
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Click "Add Alternative Option" above to create Binomo-style selectable cards (UPI, Paytm, PhonePe, Google Pay, Binance Pay, Bybit Pay, etc.).
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {alternativePaymentOptions.map((opt) => {
+                const isActive = opt.isActive !== false;
+                const isTimed = (opt.speedText || "").toLowerCase().includes("min") || (opt.speedText || "").toLowerCase().includes("hour");
+                return (
+                  <div
+                    key={opt.id}
+                    className={`relative p-3.5 rounded-2xl border transition-all bg-white dark:bg-slate-900 ${
+                      isActive
+                        ? "border-slate-200 dark:border-slate-800"
+                        : "border-slate-200/60 dark:border-slate-800/60 opacity-65"
+                    }`}
+                  >
+                    {opt.badge && (
+                      <span className="absolute -top-2 right-3 px-2.5 py-0.5 rounded-full bg-indigo-600 text-white text-[10px] font-bold shadow-xs">
+                        {opt.badge}
+                      </span>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <PaymentMethodAvatar iconType={opt.iconType} title={opt.title} size="md" />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+                              {opt.title}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-extrabold uppercase ${
+                                isActive
+                                  ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300"
+                                  : "bg-slate-100 dark:bg-slate-800 text-slate-500"
+                              }`}
+                            >
+                              {isActive ? "Active" : "Hidden"}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            <span className="inline-flex items-center gap-1 font-semibold text-indigo-600 dark:text-indigo-400">
+                              {isTimed ? <Clock className="h-3 w-3" /> : <Zap className="h-3 w-3" />}
+                              {opt.speedText || "Instant"}
+                            </span>
+                            {opt.minAmountText && (
+                              <>
+                                <span>•</span>
+                                <span>{opt.minAmountText}</span>
+                              </>
+                            )}
+                            {opt.paymentAddress && (
+                              <>
+                                <span>•</span>
+                                <span className="font-mono font-semibold text-slate-700 dark:text-slate-300 break-all">
+                                  {opt.paymentAddress}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          {opt.note && (
+                            <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 whitespace-pre-line">
+                              {opt.note}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleAltActive(opt)}
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
+                            isActive
+                              ? "bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+                              : "bg-emerald-600 hover:bg-emerald-700 text-white"
+                          }`}
+                        >
+                          {isActive ? "Hide" : "Activate"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openEditAltForm(opt)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/70 dark:hover:bg-indigo-900 text-indigo-600 dark:text-indigo-300 rounded-lg text-[11px] font-bold cursor-pointer"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          <span>Edit</span>
+                        </button>
+                        {confirmDeleteAltId === opt.id ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteAltOption(opt)}
+                              className="px-2 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[11px] font-bold cursor-pointer"
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteAltId(null)}
+                              className="px-2 py-1.5 bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-[11px] font-bold cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteAltId(opt.id)}
+                            className="p-1.5 bg-slate-100 hover:bg-rose-50 dark:bg-slate-800 dark:hover:bg-rose-950/60 text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 rounded-lg cursor-pointer"
+                            title="Delete Option"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* General Deposit Note (Theme-Based Colors) */}
+          <form
+            onSubmit={handleSavePaymentNote}
+            className="pt-4 border-t border-slate-200/80 dark:border-slate-800 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Info className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100 uppercase tracking-wider">
+                  General Deposit Instructions Note (Optional)
+                </h4>
+              </div>
+              <span className="px-2 py-0.5 bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-full text-[10px] font-bold uppercase">
+                Theme Styled
+              </span>
+            </div>
+
+            <textarea
+              rows={3}
+              value={noteDraft}
+              onChange={(e) => setNoteDraft(e.target.value)}
+              placeholder={`Example:\nPayment karne ke baad 12-digit UTR / Reference number zaroor submit karein.`}
+              className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500 resize-y leading-relaxed"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={handleClearPaymentNote}
+                disabled={isSavingNote || !noteDraft.trim()}
+                className="px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Clear Note
+              </button>
+
+              <button
+                type="submit"
+                disabled={isSavingNote}
+                className="inline-flex items-center gap-1.5 px-5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-xs cursor-pointer"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>{isSavingNote ? "Saving Note..." : "Save General Note"}</span>
+              </button>
+            </div>
+          </form>
+        </div>
       </div>
 
       {/* 1. ADMIN SECURITY CREDENTIALS (PASSWORD & 6-DIGIT PIN) */}

@@ -13,7 +13,7 @@ import {
   limit
 } from "firebase/firestore";
 import { db } from "./firebase";
-import { UserProfile, TradePool, AdminConfig, WalletTransaction, SupportMessage, PaymentDetails, PaymentGateway, WalletLimits, SoloTradingConfig, AdminUserAccount } from "./types";
+import { UserProfile, TradePool, AdminConfig, WalletTransaction, SupportMessage, PaymentDetails, PaymentGateway, AlternativePaymentOption, WalletLimits, SoloTradingConfig, AdminUserAccount } from "./types";
 import { 
   initializeDatabase, 
   resetAllUsers,
@@ -188,6 +188,7 @@ export default function App() {
   const [paymentGateways, setPaymentGateways] = useState<PaymentGateway[]>(DEFAULT_PAYMENT_GATEWAYS);
   const [paymentDetails, setPaymentDetails] = useState<PaymentDetails>(DEFAULT_PAYMENT_DETAILS);
   const [paymentNote, setPaymentNote] = useState<string>(DEFAULT_PAYMENT_NOTE);
+  const [alternativePaymentOptions, setAlternativePaymentOptions] = useState<AlternativePaymentOption[]>([]);
   const [depositProcessingTime, setDepositProcessingTime] = useState<string>(DEFAULT_DEPOSIT_PROCESSING_TIME);
   const [withdrawalProcessingTime, setWithdrawalProcessingTime] = useState<string>(DEFAULT_WITHDRAWAL_PROCESSING_TIME);
   const [walletLimits, setWalletLimits] = useState<WalletLimits>(DEFAULT_WALLET_LIMITS);
@@ -582,6 +583,7 @@ export default function App() {
       setPaymentGateways(settings.gateways);
       setPaymentDetails(settings.paymentDetails);
       setPaymentNote(settings.paymentNote);
+      setAlternativePaymentOptions(settings.alternativePaymentOptions || []);
       setDepositProcessingTime(settings.depositProcessingTime);
       setWithdrawalProcessingTime(settings.withdrawalProcessingTime);
       setWalletLimits(settings.walletLimits);
@@ -1443,6 +1445,7 @@ export default function App() {
                 paymentDetails={paymentDetails}
                 paymentGateways={paymentGateways}
                 paymentNote={paymentNote}
+                alternativePaymentOptions={alternativePaymentOptions}
                 depositProcessingTime={depositProcessingTime}
                 withdrawalProcessingTime={withdrawalProcessingTime}
                 walletLimits={walletLimits}
@@ -1481,6 +1484,7 @@ export default function App() {
                 paymentDetails={paymentDetails}
                 paymentGateways={paymentGateways}
                 paymentNote={paymentNote}
+                alternativePaymentOptions={alternativePaymentOptions}
                 depositProcessingTime={depositProcessingTime}
                 withdrawalProcessingTime={withdrawalProcessingTime}
                 walletLimits={walletLimits}

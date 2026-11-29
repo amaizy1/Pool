@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
-import { UserProfile, WalletTransaction, PaymentDetails, PaymentGateway, WithdrawalField, WalletLimits, DEFAULT_LIMITS_POLICY_NOTE, WalletTransferConfig } from "../types";
+import { UserProfile, WalletTransaction, PaymentDetails, PaymentGateway, AlternativePaymentOption, WithdrawalField, WalletLimits, DEFAULT_LIMITS_POLICY_NOTE, WalletTransferConfig } from "../types";
+import { PaymentMethodAvatar } from "./PaymentMethodAvatar";
 import { 
   ArrowUpCircle, 
   ArrowDownCircle, 
@@ -51,6 +52,7 @@ interface WalletPanelProps {
   paymentDetails?: PaymentDetails;
   paymentGateways?: PaymentGateway[];
   paymentNote?: string;
+  alternativePaymentOptions?: AlternativePaymentOption[];
   depositProcessingTime?: string;
   withdrawalProcessingTime?: string;
   walletLimits?: WalletLimits;
@@ -62,6 +64,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
   paymentDetails = DEFAULT_PAYMENT_DETAILS,
   paymentGateways = [],
   paymentNote = "",
+  alternativePaymentOptions = [],
   depositProcessingTime = DEFAULT_DEPOSIT_PROCESSING_TIME,
   withdrawalProcessingTime = DEFAULT_WITHDRAWAL_PROCESSING_TIME,
   walletLimits = DEFAULT_WALLET_LIMITS,
@@ -75,6 +78,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [isQrModalOpen, setIsQrModalOpen] = useState(false);
   const [selectedGatewayId, setSelectedGatewayId] = useState<string>("");
+  const [selectedAltOptionId, setSelectedAltOptionId] = useState<string | null>(null);
   const [showPolicyInfo, setShowPolicyInfo] = useState(true);
 
   const [withdrawalFields, setWithdrawalFields] = useState<WithdrawalField[]>(DEFAULT_WITHDRAWAL_FIELDS);
@@ -109,6 +113,14 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
     : [paymentDetails || DEFAULT_PAYMENT_DETAILS];
 
   const currentGateway = activeGateways.find((g) => g.id === selectedGatewayId) || activeGateways[0] || paymentDetails || DEFAULT_PAYMENT_DETAILS;
+
+  const activeAltOptions = (alternativePaymentOptions || []).filter((o) => o.isActive !== false);
+  const selectedAltOption = activeAltOptions.find((o) => o.id === selectedAltOptionId)
+    || (activeGateways.length === 0 ? activeAltOptions[0] || null : null);
+  const hasAnyDepositOption = activeGateways.length > 0 || activeAltOptions.length > 0;
+  const selectedDepositMethodLabel = selectedAltOption
+    ? selectedAltOption.title
+    : (currentGateway.title || currentGateway.bankName || "Official UPI / Bank");
 
   const handleCopy = (text: string, key: string) => {
     navigator.clipboard.writeText(text);
@@ -274,7 +286,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
         throw new Error(`Insufficient Available Balance! You can only withdraw up to ₹${available.toFixed(2)}.`);
       }
 
-      if (activeAction === "DEPOSIT" && activeGateways.length === 0) {
+      if (activeAction === "DEPOSIT" && !hasAnyDepositOption) {
         throw new Error("Deposits are currently disabled by Admin. Payment options are offline.");
       }
 
@@ -314,7 +326,8 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
         activeAction as "DEPOSIT" | "WITHDRAWAL", 
         parsedAmount, 
         compiledTxDetails, 
-        submissionWithdrawalData
+        submissionWithdrawalData,
+        activeAction === "DEPOSIT" ? selectedDepositMethodLabel : undefined
       );
       setSuccessMsg(`Your ${activeAction.toLowerCase()} request for ₹${parsedAmount} was submitted successfully! It is pending administrator approval.`);
       setAmount("");
@@ -815,10 +828,10 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
 
         {/* Deposit Bank & UPI Details Banner */}
         {activeAction === "DEPOSIT" && (() => {
-          if (activeGateways.length === 0) {
+          if (!hasAnyDepositOption) {
             return (
-              <div className="mb-6 p-5 sm:p-6 bg-rose-50/90 dark:bg-rose-950/40 border border-rose-200/90 dark:border-rose-900/60 rounded-2xl flex flex-col items-center justify-center text-center gap-3 shadow-2xs">
-                <div className="p-3 bg-rose-100 dark:bg-rose-900/60 text-rose-600 dark:text-rose-400 rounded-full">
+              <div className="mb-6 p-5 sm:p-6 bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-2xl flex flex-col items-center justify-center text-center gap-3 shadow-2xs">
+                <div className="p-3 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-full">
                   <Ban className="h-7 w-7" />
                 </div>
                 <div>
@@ -842,6 +855,8 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
 
           return (
             <div className="mb-6 p-4 sm:p-5 bg-slate-50/80 dark:bg-slate-950/60 border border-indigo-100 dark:border-indigo-900/40 rounded-2xl flex flex-col gap-4 shadow-2xs">
+              {activeGateways.length > 0 && (
+              <>
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200/60 dark:border-slate-800 pb-3">
                 <div className="flex items-center gap-2">
                   <div className="p-1.5 bg-indigo-600 text-white rounded-lg">
@@ -852,7 +867,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                       Official Deposit Payment Details
                     </h3>
                     <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                      Send funds using UPI QR, UPI ID or Bank Transfer, then submit your transaction reference below.
+                      Send funds using UPI QR, UPI ID, Bank Transfer, or choose an Alternative Option below.
                     </p>
                   </div>
                 </div>
@@ -868,22 +883,28 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                     Select Preferred Payment Gateway ({activeGateways.length} Available):
                   </span>
                   <div className="flex flex-wrap gap-1.5">
-                    {activeGateways.map((gw) => (
-                      <button
-                        key={gw.id}
-                        type="button"
-                        onClick={() => setSelectedGatewayId(gw.id)}
-                        className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer border flex items-center gap-1.5 ${
-                          currentGateway.id === gw.id
-                            ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
-                            : "bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-indigo-400"
-                        }`}
-                      >
-                        <Building2 className="h-3.5 w-3.5" />
-                        <span>{gw.title || gw.bankName || "UPI Gateway"}</span>
-                        {currentGateway.id === gw.id && <Check className="h-3 w-3 ml-0.5" />}
-                      </button>
-                    ))}
+                    {activeGateways.map((gw) => {
+                      const isGatewaySelected = !selectedAltOption && currentGateway.id === gw.id;
+                      return (
+                        <button
+                          key={gw.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedGatewayId(gw.id);
+                            setSelectedAltOptionId(null);
+                          }}
+                          className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer border flex items-center gap-1.5 ${
+                            isGatewaySelected
+                              ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                              : "bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-indigo-400"
+                          }`}
+                        >
+                          <Building2 className="h-3.5 w-3.5" />
+                          <span>{gw.title || gw.bankName || "UPI Gateway"}</span>
+                          {isGatewaySelected && <Check className="h-3 w-3 ml-0.5" />}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -1084,8 +1105,8 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
 
               {/* Selected Gateway Specific Note (if configured by Admin) */}
               {currentGateway.paymentNote && currentGateway.paymentNote.trim().length > 0 && (
-                <div className="p-3 bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/80 dark:border-indigo-900/50 rounded-xl flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between gap-2 text-indigo-800 dark:text-indigo-300">
+                <div className="p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2 text-slate-800 dark:text-slate-200">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <Info className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
                       <span className="text-[11px] font-bold uppercase tracking-wider truncate">
@@ -1095,7 +1116,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                     <button
                       type="button"
                       onClick={() => handleCopy(currentGateway.paymentNote || "", "gwNote")}
-                      className="px-2 py-0.5 bg-indigo-100 hover:bg-indigo-200 dark:bg-indigo-900/60 dark:hover:bg-indigo-900 text-indigo-700 dark:text-indigo-200 rounded text-[10px] font-bold flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                      className="px-2 py-0.5 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/70 dark:hover:bg-indigo-900 text-indigo-700 dark:text-indigo-200 rounded text-[10px] font-bold flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
                     >
                       {copiedKey === "gwNote" ? (
                         <>
@@ -1110,30 +1131,209 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                       )}
                     </button>
                   </div>
-                  <div className="text-xs text-indigo-900/90 dark:text-indigo-200/90 whitespace-pre-line leading-relaxed font-medium pl-4 border-l-2 border-indigo-400 dark:border-indigo-600">
+                  <div className="text-xs text-slate-700 dark:text-slate-300 whitespace-pre-line leading-relaxed font-medium pl-4 border-l-2 border-indigo-500">
                     {currentGateway.paymentNote}
                   </div>
                 </div>
               )}
+              </>
+              )}
 
-              {/* Admin Payment Instructions & Alternative Options Note */}
+              {/* Binomo-Style Selectable Multiple Alternative Payment Options (Theme-Based) */}
+              {activeAltOptions.length > 0 && (
+                <div className="space-y-2.5 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <h4 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 font-display tracking-tight">
+                        Alternative Payment Options
+                      </h4>
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/60">
+                        {activeAltOptions.length} Methods
+                      </span>
+                    </div>
+                    <span className="text-[10.5px] font-semibold text-slate-500 dark:text-slate-400">
+                      Tap a method to select for deposit
+                    </span>
+                  </div>
+
+                  <div className="flex flex-col gap-2.5">
+                    {activeAltOptions.map((opt) => {
+                      const isSelected = selectedAltOption?.id === opt.id;
+                      const isTimed =
+                        (opt.speedText || "").toLowerCase().includes("min") ||
+                        (opt.speedText || "").toLowerCase().includes("hour");
+
+                      return (
+                        <div
+                          key={opt.id}
+                          onClick={() => setSelectedAltOptionId(opt.id)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setSelectedAltOptionId(opt.id);
+                            }
+                          }}
+                          className={`relative rounded-2xl border transition-all cursor-pointer p-3.5 ${
+                            isSelected
+                              ? "bg-indigo-50/60 dark:bg-indigo-950/35 border-indigo-500 dark:border-indigo-500 ring-1 ring-indigo-500/30 shadow-xs"
+                              : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-indigo-300 dark:hover:border-indigo-700"
+                          }`}
+                        >
+                          {opt.badge && (
+                            <span className="absolute -top-2 right-3 px-2.5 py-0.5 rounded-full bg-indigo-600 text-white text-[10px] font-bold shadow-xs tracking-wide">
+                              {opt.badge}
+                            </span>
+                          )}
+
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <PaymentMethodAvatar iconType={opt.iconType} title={opt.title} size="md" />
+                              <div className="min-w-0">
+                                <div className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+                                  {opt.title}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                                  <span className="inline-flex items-center gap-1 font-semibold text-indigo-600 dark:text-indigo-400">
+                                    {isTimed ? (
+                                      <Clock className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <Zap className="h-3.5 w-3.5 fill-indigo-500/20" />
+                                    )}
+                                    <span>{opt.speedText || "Instant"}</span>
+                                  </span>
+                                  {opt.minAmountText && (
+                                    <>
+                                      <span className="text-slate-400">•</span>
+                                      <span className="font-medium text-slate-600 dark:text-slate-400">
+                                        {opt.minAmountText}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div
+                              className={`w-5 h-5 rounded-full shrink-0 flex items-center justify-center border transition-colors ${
+                                isSelected
+                                  ? "bg-indigo-600 border-indigo-600 text-white"
+                                  : "border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                              }`}
+                            >
+                              {isSelected && <Check className="h-3 w-3 stroke-[3]" />}
+                            </div>
+                          </div>
+
+                          {/* Expanded Payment Address & Note when Selected */}
+                          {isSelected && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="mt-3 pt-3 border-t border-indigo-200/70 dark:border-indigo-800/60 space-y-2.5"
+                            >
+                              {opt.paymentAddress && (
+                                <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                                  <div className="min-w-0">
+                                    <span className="text-[9.5px] uppercase font-bold text-slate-400 block">
+                                      Payment ID / Address
+                                    </span>
+                                    <span className="text-xs font-mono font-extrabold text-slate-900 dark:text-slate-100 break-all select-all">
+                                      {opt.paymentAddress}
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCopy(opt.paymentAddress || "", `alt_addr_${opt.id}`)}
+                                    className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10.5px] font-bold flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                                  >
+                                    {copiedKey === `alt_addr_${opt.id}` ? (
+                                      <>
+                                        <Check className="h-3 w-3" />
+                                        <span>Copied</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="h-3 w-3" />
+                                        <span>Copy</span>
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+                              )}
+
+                              {opt.note && (
+                                <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[10px] uppercase font-bold text-indigo-600 dark:text-indigo-400 flex items-center gap-1">
+                                      <Info className="h-3 w-3" /> Instructions
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopy(opt.note || "", `alt_note_${opt.id}`)}
+                                      className="px-2 py-0.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                                    >
+                                      {copiedKey === `alt_note_${opt.id}` ? (
+                                        <>
+                                          <Check className="h-3 w-3 text-emerald-500" />
+                                          <span>Copied</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="h-3 w-3" />
+                                          <span>Copy Note</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                  <p className="text-xs text-slate-700 dark:text-slate-300 whitespace-pre-line leading-relaxed pl-3 border-l-2 border-indigo-500 select-text">
+                                    {opt.note}
+                                  </p>
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-semibold text-indigo-700 dark:text-indigo-300">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <CheckCircle className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                                  Selected for Deposit — Admin will see: <strong>{opt.title}</strong>
+                                </span>
+                                {activeGateways.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedAltOptionId(null)}
+                                    className="text-[10.5px] font-bold text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-300 underline cursor-pointer"
+                                  >
+                                    Use Official Gateway
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* General Admin Payment Instructions Note (Theme-Based Colors) */}
               {paymentNote && paymentNote.trim().length > 0 && (
-                <div className="p-3.5 bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/40 rounded-xl flex flex-col gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5 text-amber-800 dark:text-amber-300">
-                    <Info className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div className="p-3.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-slate-800 dark:text-slate-100">
+                    <Info className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
                     <span className="text-xs font-bold font-display uppercase tracking-wider">
-                      Payment Information & Alternative Options Note
+                      Payment Information & Deposit Note
                     </span>
                     <div className="ml-auto flex items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => handleCopy(paymentNote, "paymentNote")}
-                        className="px-2 py-0.5 bg-amber-200/70 hover:bg-amber-200 dark:bg-amber-900/70 dark:hover:bg-amber-900 text-amber-900 dark:text-amber-100 rounded text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                        title="Copy Alternative Deposit Note"
+                        className="px-2 py-0.5 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/70 dark:hover:bg-indigo-900 text-indigo-700 dark:text-indigo-200 rounded text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                        title="Copy Deposit Note"
                       >
                         {copiedKey === "paymentNote" ? (
                           <>
-                            <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                            <Check className="h-3 w-3 text-emerald-500" />
                             <span>Copied</span>
                           </>
                         ) : (
@@ -1143,12 +1343,12 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                           </>
                         )}
                       </button>
-                      <span className="text-[9px] px-1.5 py-0.5 bg-amber-200/60 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 font-extrabold rounded font-mono">
-                        ALTERNATIVE OPTION
+                      <span className="text-[9px] px-1.5 py-0.5 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-extrabold rounded font-mono">
+                        PAYMENT NOTE
                       </span>
                     </div>
                   </div>
-                  <div className="text-xs text-amber-900/90 dark:text-amber-200/90 whitespace-pre-line leading-relaxed font-medium pl-5 border-l-2 border-amber-400 dark:border-amber-600 select-text">
+                  <div className="text-xs text-slate-700 dark:text-slate-300 whitespace-pre-line leading-relaxed font-medium pl-4 border-l-2 border-indigo-500 select-text">
                     {paymentNote}
                   </div>
                 </div>
@@ -1533,6 +1733,31 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
             </div>
           )}
 
+          {activeAction === "DEPOSIT" && hasAnyDepositOption && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2 min-w-0">
+                {selectedAltOption ? (
+                  <PaymentMethodAvatar iconType={selectedAltOption.iconType} title={selectedAltOption.title} size="sm" />
+                ) : (
+                  <div className="w-8 h-8 rounded-full bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                    <Building2 className="h-4 w-4" />
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <span className="text-[9.5px] uppercase font-bold text-slate-400 dark:text-slate-500 block leading-none">
+                    Selected Deposit Method
+                  </span>
+                  <span className="text-xs font-extrabold text-slate-900 dark:text-slate-100 truncate block mt-0.5">
+                    {selectedDepositMethodLabel}
+                  </span>
+                </div>
+              </div>
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/60">
+                Sent to Admin
+              </span>
+            </div>
+          )}
+
           <div>
             <label className="block text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 tracking-wider">
               {activeAction === "DEPOSIT" ? "Transaction Details *" : "Additional Notes / Comments (Optional)"}
@@ -1574,7 +1799,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
             type="submit"
             disabled={
               isSubmitting ||
-              (activeAction === "DEPOSIT" && (!effectiveLimits.depositsEnabled || activeGateways.length === 0)) ||
+              (activeAction === "DEPOSIT" && (!effectiveLimits.depositsEnabled || !hasAnyDepositOption)) ||
               (activeAction === "WITHDRAWAL" && !effectiveLimits.withdrawalsEnabled)
             }
             className="w-full sm:w-auto px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-850 active:scale-95 text-white text-xs font-bold rounded-lg shadow-xs transition-all duration-75 cursor-pointer text-center disabled:opacity-50 disabled:cursor-not-allowed"
@@ -1585,7 +1810,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
               ? "Deposits Disabled by Admin"
               : activeAction === "WITHDRAWAL" && !effectiveLimits.withdrawalsEnabled
               ? "Withdrawals Disabled by Admin"
-              : activeAction === "DEPOSIT" && activeGateways.length === 0
+              : activeAction === "DEPOSIT" && !hasAnyDepositOption
               ? "Payment Gateways Offline"
               : `Submit ${activeAction === "DEPOSIT" ? "Deposit" : "Withdrawal"} Request`}
           </button>

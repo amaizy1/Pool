@@ -37,7 +37,7 @@ export const ApprovalsTab: React.FC<ApprovalsTabProps> = ({
       const q = searchQuery.toLowerCase();
       const matchId = tx.id.toLowerCase().includes(q);
       const matchUser = (tx.userName || "").toLowerCase().includes(q) || (tx.userEmail || "").toLowerCase().includes(q);
-      const matchMethod = ((tx as any).paymentMethod || "").toLowerCase().includes(q);
+      const matchMethod = (tx.depositMethod || tx.paymentMethod || "").toLowerCase().includes(q);
       const matchDetails = (tx.txDetails || "").toLowerCase().includes(q);
       const matchRef = (tx.referenceId || "").toLowerCase().includes(q);
       if (!matchId && !matchUser && !matchMethod && !matchDetails && !matchRef) return false;
@@ -167,49 +167,63 @@ export const ApprovalsTab: React.FC<ApprovalsTabProps> = ({
                         ₹{tx.amount.toLocaleString()}
                       </td>
                       <td className="p-3 min-w-[220px] max-w-[320px]">
-                        {tx.txDetails ? (
-                          <div className="space-y-1">
-                            <div className="inline-flex items-center gap-1.5 max-w-full bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/80 dark:border-indigo-700/60 rounded-xl px-2.5 py-1.5">
-                              <span className="font-mono font-semibold text-[11px] text-indigo-700 dark:text-indigo-200 leading-snug break-words select-all">
-                                {tx.txDetails}
+                        <div className="space-y-1.5">
+                          {(tx.depositMethod || tx.paymentMethod) && (
+                            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-bold">
+                              <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 shrink-0" />
+                              <span className="text-slate-500 dark:text-slate-400 uppercase tracking-wider text-[9px]">
+                                Method:
                               </span>
-                              <button
-                                type="button"
-                                onClick={() => handleCopyDetails(tx.id, tx.txDetails || "")}
-                                title="Copy Transaction Details"
-                                className="p-1 shrink-0 rounded-lg bg-white/80 dark:bg-slate-800/90 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 text-slate-500 dark:text-slate-300 cursor-pointer transition-colors"
-                              >
-                                {copiedTxId === tx.id ? (
-                                  <Check className="h-3.5 w-3.5 text-emerald-500" />
-                                ) : (
-                                  <Copy className="h-3.5 w-3.5" />
-                                )}
-                              </button>
+                              <span className="text-indigo-700 dark:text-indigo-300">
+                                {tx.depositMethod || tx.paymentMethod}
+                              </span>
                             </div>
-                            {tx.referenceId && tx.referenceId !== tx.txDetails && (
-                              <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono whitespace-nowrap">
-                                Ref: {tx.referenceId}
+                          )}
+
+                          {tx.txDetails ? (
+                            <div className="space-y-1">
+                              <div className="inline-flex items-center gap-1.5 max-w-full bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/80 dark:border-indigo-700/60 rounded-xl px-2.5 py-1.5">
+                                <span className="font-mono font-semibold text-[11px] text-indigo-700 dark:text-indigo-200 leading-snug break-words select-all">
+                                  {tx.txDetails}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyDetails(tx.id, tx.txDetails || "")}
+                                  title="Copy Transaction Details"
+                                  className="p-1 shrink-0 rounded-lg bg-white/80 dark:bg-slate-800/90 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 text-slate-500 dark:text-slate-300 cursor-pointer transition-colors"
+                                >
+                                  {copiedTxId === tx.id ? (
+                                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                                  ) : (
+                                    <Copy className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
                               </div>
-                            )}
-                          </div>
-                        ) : tx.withdrawalData && Object.keys(tx.withdrawalData).length > 0 ? (
-                          <div className="space-y-1 text-[11px] bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60 rounded-xl px-2.5 py-1.5">
-                            {Object.entries(tx.withdrawalData).map(([k, v]) => (
-                              <div key={k} className="text-slate-800 dark:text-slate-200 break-words leading-snug">
-                                <span className="font-semibold text-slate-500 dark:text-slate-400">{k}:</span> {v}
-                              </div>
-                            ))}
-                          </div>
-                        ) : (
-                          <div>
-                            <div className="font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                              {tx.referenceId || (tx as any).paymentMethod || (tx as any).description || "No Details"}
+                              {tx.referenceId && tx.referenceId !== tx.txDetails && (
+                                <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono whitespace-nowrap">
+                                  Ref: {tx.referenceId}
+                                </div>
+                              )}
                             </div>
-                            {(tx as any).accountNumber && (
-                              <div className="text-[10px] text-slate-500 whitespace-nowrap">Acc: {(tx as any).accountNumber}</div>
-                            )}
-                          </div>
-                        )}
+                          ) : tx.withdrawalData && Object.keys(tx.withdrawalData).length > 0 ? (
+                            <div className="space-y-1 text-[11px] bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60 rounded-xl px-2.5 py-1.5">
+                              {Object.entries(tx.withdrawalData).map(([k, v]) => (
+                                <div key={k} className="text-slate-800 dark:text-slate-200 break-words leading-snug">
+                                  <span className="font-semibold text-slate-500 dark:text-slate-400">{k}:</span> {v}
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <div>
+                              <div className="font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                                {tx.referenceId || tx.depositMethod || tx.paymentMethod || (tx as any).description || "No Details"}
+                              </div>
+                              {(tx as any).accountNumber && (
+                                <div className="text-[10px] text-slate-500 whitespace-nowrap">Acc: {(tx as any).accountNumber}</div>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </td>
                       <td className="p-3 text-[11px] text-slate-500">
                         {tx.createdAt ? new Date(tx.createdAt).toLocaleString() : "-"}

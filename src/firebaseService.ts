@@ -30,6 +30,7 @@ import {
   SupportThreadMessage,
   PaymentDetails,
   PaymentGateway,
+  AlternativePaymentOption,
   WithdrawalField,
   WalletLimits,
   DEFAULT_LIMITS_POLICY_NOTE,
@@ -631,7 +632,8 @@ export async function createWalletRequest(
   type: "DEPOSIT" | "WITHDRAWAL",
   amount: number,
   txDetails?: string,
-  withdrawalData?: Record<string, string>
+  withdrawalData?: Record<string, string>,
+  depositMethod?: string
 ): Promise<string> {
   if (typeof navigator !== "undefined" && !navigator.onLine) {
     throw new Error("⚠️ Internet Disconnected: Cannot submit transaction request while offline. Please check your internet connection.");
@@ -705,6 +707,9 @@ export async function createWalletRequest(
       balanceBefore: user.availableBalance,
       balanceAfter: user.availableBalance, // stays same until approved
       txDetails: txDetails || "",
+      ...(depositMethod && depositMethod.trim()
+        ? { depositMethod: depositMethod.trim(), paymentMethod: depositMethod.trim() }
+        : {}),
       ...(withdrawalData ? { withdrawalData } : {})
     };
 
@@ -2452,6 +2457,17 @@ export async function savePaymentNote(note: string): Promise<void> {
 }
 
 /**
+ * Save Multiple Alternative Payment Options in Firestore
+ */
+export async function saveAlternativePaymentOptions(options: AlternativePaymentOption[]): Promise<void> {
+  const paymentRef = doc(db, "app_settings", "payment_details");
+  await setDoc(paymentRef, {
+    alternativePaymentOptions: options,
+    updatedAt: new Date().toISOString()
+  }, { merge: true });
+}
+
+/**
  * Subscribe to real-time Deposit Payment Gateways list in Firestore
  */
 export function subscribePaymentGateways(callback: (gateways: PaymentGateway[]) => void) {
@@ -2497,6 +2513,7 @@ export interface CombinedPaymentSettings {
   gateways: PaymentGateway[];
   paymentDetails: PaymentDetails;
   paymentNote: string;
+  alternativePaymentOptions: AlternativePaymentOption[];
   depositProcessingTime: string;
   withdrawalProcessingTime: string;
   walletLimits: WalletLimits;
@@ -2519,6 +2536,9 @@ export function subscribeAppPaymentSettings(callback: (settings: CombinedPayment
       const note: string = typeof data.paymentNote === "string"
         ? data.paymentNote
         : DEFAULT_PAYMENT_NOTE;
+      const alternativePaymentOptions: AlternativePaymentOption[] = Array.isArray(data.alternativePaymentOptions)
+        ? data.alternativePaymentOptions
+        : [];
       const depositTime: string = data.depositProcessingTime || DEFAULT_DEPOSIT_PROCESSING_TIME;
       const withdrawalTime: string = data.withdrawalProcessingTime || DEFAULT_WITHDRAWAL_PROCESSING_TIME;
       const limits: WalletLimits = {
@@ -2540,6 +2560,7 @@ export function subscribeAppPaymentSettings(callback: (settings: CombinedPayment
         gateways,
         paymentDetails: primaryDetails,
         paymentNote: note,
+        alternativePaymentOptions,
         depositProcessingTime: depositTime,
         withdrawalProcessingTime: withdrawalTime,
         walletLimits: limits
@@ -2549,6 +2570,7 @@ export function subscribeAppPaymentSettings(callback: (settings: CombinedPayment
         gateways: DEFAULT_PAYMENT_GATEWAYS,
         paymentDetails: DEFAULT_PAYMENT_DETAILS,
         paymentNote: DEFAULT_PAYMENT_NOTE,
+        alternativePaymentOptions: [],
         depositProcessingTime: DEFAULT_DEPOSIT_PROCESSING_TIME,
         withdrawalProcessingTime: DEFAULT_WITHDRAWAL_PROCESSING_TIME,
         walletLimits: DEFAULT_WALLET_LIMITS
@@ -2560,6 +2582,7 @@ export function subscribeAppPaymentSettings(callback: (settings: CombinedPayment
       gateways: DEFAULT_PAYMENT_GATEWAYS,
       paymentDetails: DEFAULT_PAYMENT_DETAILS,
       paymentNote: DEFAULT_PAYMENT_NOTE,
+      alternativePaymentOptions: [],
       depositProcessingTime: DEFAULT_DEPOSIT_PROCESSING_TIME,
       withdrawalProcessingTime: DEFAULT_WITHDRAWAL_PROCESSING_TIME,
       walletLimits: DEFAULT_WALLET_LIMITS

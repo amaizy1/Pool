@@ -318,6 +318,30 @@ export interface PaymentGateway {
 
 export type PaymentDetails = PaymentGateway;
 
+export type AlternativePaymentIconType =
+  | "upi"
+  | "qr"
+  | "paytm"
+  | "phonepe"
+  | "gpay"
+  | "binance"
+  | "bybit"
+  | "crypto"
+  | "bank"
+  | "wallet";
+
+export interface AlternativePaymentOption {
+  id: string;
+  title: string;
+  iconType?: AlternativePaymentIconType;
+  speedText?: string; // e.g. "Instant", "3 min"
+  minAmountText?: string; // e.g. "from ₹500"
+  badge?: string; // Optional pill badge e.g. "Fast", "Popular", "5% Bonus"
+  paymentAddress?: string; // Copyable UPI ID, Pay ID, Wallet Address, Account No
+  note?: string; // Additional instructions for user
+  isActive?: boolean;
+}
+
 export interface AdminConfig {
   targetAmount: number;
   minContribution: number;
@@ -354,6 +378,8 @@ export interface WalletTransaction {
   balanceAfter?: number;
   referenceId?: string; // poolId, transferId, etc.
   txDetails?: string;
+  depositMethod?: string; // Selected deposit method / alternative payment option title
+  paymentMethod?: string; // Alias for backward compatibility in approvals view
   withdrawalData?: Record<string, string>;
   counterpartyUserId?: string;
   counterpartyName?: string;

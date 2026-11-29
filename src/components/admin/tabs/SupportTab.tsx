@@ -374,7 +374,7 @@ export const SupportTab: React.FC<SupportTabProps> = ({
 
     try {
       setIsSendingReply(true);
-      await replyToSupportMessage(activeTicket.id, cleanReply, resolveOnSend, `Support Admin (${adminEmail})`);
+      await replyToSupportMessage(activeTicket.id, cleanReply, resolveOnSend, "Support Admin");
       setReplyText("");
       playChime();
       onTriggerNotification?.("Reply sent to user successfully!", "success");
@@ -1030,7 +1030,7 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                           ) : (
                             <>
                               <ShieldCheck className="h-3.5 w-3.5 text-indigo-500" />
-                              <span>{safeStr(item.senderName, "Support Admin")}</span>
+                              <span>Support Admin</span>
                             </>
                           )}
                           <span className="font-mono font-normal text-slate-400 ml-1">

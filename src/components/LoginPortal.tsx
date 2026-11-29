@@ -1109,7 +1109,7 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
                                 className="p-3 bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 rounded-xl space-y-2"
                               >
                                 <div className="flex items-center justify-between gap-2 text-[10px] text-emerald-700 dark:text-emerald-300 font-bold">
-                                  <span>{reply.senderName || "Support Admin"}</span>
+                                  <span>Support Admin</span>
                                   <div className="flex items-center gap-2">
                                     {reply.timestamp && (
                                       <span className="font-mono font-normal opacity-80">
