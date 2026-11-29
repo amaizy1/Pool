@@ -1144,6 +1144,57 @@ export async function adminUpdateUserKycAndBank(
 }
 
 /**
+ * Generate a unique, easy-to-type Tracking Number for Forgot Login ID recovery requests (e.g. REC-482917)
+ */
+export function generateRecoveryTrackingNumber(): string {
+  const bytes = new Uint32Array(1);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    bytes[0] = Math.floor(Math.random() * 1_000_000_000);
+  }
+  const sixDigit = String(100000 + (bytes[0] % 900000));
+  return `REC-${sixDigit}`;
+}
+
+/**
+ * Normalize a user-entered tracking number (accepts "REC-482917", "rec 482917", or "482917")
+ */
+export function normalizeRecoveryTrackingNumber(input: string): string {
+  const cleaned = input.trim().toUpperCase().replace(/\s+/g, "");
+  if (!cleaned) return "";
+  if (cleaned.startsWith("REC-")) return cleaned;
+  if (cleaned.startsWith("REC")) return `REC-${cleaned.slice(3).replace(/^-+/, "")}`;
+  if (/^\d{6}$/.test(cleaned)) return `REC-${cleaned}`;
+  return cleaned;
+}
+
+/**
+ * Look up a Forgot Login ID recovery request by its unique Tracking Number so the user can view Admin replies
+ */
+export async function findSupportTicketByTrackingNumber(trackingInput: string): Promise<SupportMessage | null> {
+  const normalized = normalizeRecoveryTrackingNumber(trackingInput);
+  if (!normalized) return null;
+
+  const q = query(
+    collection(db, "support_messages"),
+    where("trackingNumber", "==", normalized),
+    limit(1)
+  );
+  const snap = await getDocs(q);
+  if (snap.empty) return null;
+
+  const docSnap = snap.docs[0];
+  const data = docSnap.data() as SupportMessage & { deleted?: boolean };
+  if (data.deleted) return null;
+
+  return {
+    ...data,
+    id: docSnap.id
+  };
+}
+
+/**
  * Send a new Support / Help Message to Admin
  */
 export async function createSupportMessage(
@@ -1151,7 +1202,8 @@ export async function createSupportMessage(
   userEmail: string,
   userName: string,
   subject: string,
-  message: string
+  message: string,
+  trackingNumber?: string
 ): Promise<string> {
   const cleanMsg = message.trim();
   const cleanSub = subject.trim() || "General Query";
@@ -1187,7 +1239,8 @@ export async function createSupportMessage(
     unreadByAdmin: true,
     unreadByUser: false,
     lastReplyText: cleanMsg,
-    lastReplyAt: now
+    lastReplyAt: now,
+    ...(trackingNumber ? { trackingNumber: normalizeRecoveryTrackingNumber(trackingNumber) } : {})
   };
 
   await setDoc(msgRef, newMsg);

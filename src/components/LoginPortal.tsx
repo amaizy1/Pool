@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import bcrypt from "bcryptjs";
-import { UserProfile } from "../types";
+import { SupportMessage, UserProfile } from "../types";
 import { 
   ShieldCheck, 
   ShieldAlert,
@@ -22,9 +22,14 @@ import {
   PhoneCall,
   Send,
   Eye,
-  EyeOff
+  EyeOff,
+  Copy,
+  Check,
+  Search,
+  RefreshCw,
+  Clock
 } from "lucide-react";
-import { createSupportMessage, findUserByEmailInFirestore, loginAdminWithPassword, loginTraderWithPin, normalizePhoneDigits, subscribeBrandingSettings, DEFAULT_BRANDING_SETTINGS, BrandingSettings } from "../firebaseService";
+import { createSupportMessage, findSupportTicketByTrackingNumber, generateRecoveryTrackingNumber, findUserByEmailInFirestore, loginAdminWithPassword, loginTraderWithPin, normalizePhoneDigits, subscribeBrandingSettings, DEFAULT_BRANDING_SETTINGS, BrandingSettings } from "../firebaseService";
 import { loginAdminAccount } from "../services/adminRbacService";
 
 interface LoginPortalProps {
@@ -84,12 +89,29 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
 
   // Forgot Login ID Support Modal State
   const [showForgotLoginModal, setShowForgotLoginModal] = useState(false);
+  const [forgotModalTab, setForgotModalTab] = useState<"request" | "track">("request");
   const [recoveryName, setRecoveryName] = useState("");
   const [recoveryContact, setRecoveryContact] = useState("");
   const [recoveryDetails, setRecoveryDetails] = useState("");
   const [isSubmittingRecovery, setIsSubmittingRecovery] = useState(false);
   const [recoverySuccessMsg, setRecoverySuccessMsg] = useState("");
+  const [recoveryTrackingNumber, setRecoveryTrackingNumber] = useState("");
+  const [copiedTrackingNo, setCopiedTrackingNo] = useState(false);
+  const [copiedReplyIdx, setCopiedReplyIdx] = useState<string | null>(null);
   const [recoveryError, setRecoveryError] = useState("");
+
+  // Track Admin Reply by Tracking Number State
+  const [trackInput, setTrackInput] = useState("");
+  const [isTrackingLookup, setIsTrackingLookup] = useState(false);
+  const [trackedTicket, setTrackedTicket] = useState<SupportMessage | null>(null);
+  const [trackLookupError, setTrackLookupError] = useState("");
+  const [savedRecentTrackingNo, setSavedRecentTrackingNo] = useState<string>(() => {
+    try {
+      return localStorage.getItem("last_recovery_tracking_id") || "";
+    } catch {
+      return "";
+    }
+  });
 
   const [isLoggingInUser, setIsLoggingInUser] = useState(false);
 
@@ -287,19 +309,37 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
     setIsSubmittingRecovery(true);
     setRecoveryError("");
     setRecoverySuccessMsg("");
+    setRecoveryTrackingNumber("");
 
     try {
-      const fullMsg = `ACCOUNT RECOVERY REQUEST (Forgot Login ID)\n\n• Trader Name: ${recoveryName.trim()}\n• Contact Info: ${recoveryContact.trim()}\n• Account Details / History: ${recoveryDetails.trim() || "Not provided"}\n• Request Time: ${new Date().toLocaleString()}`;
+      // Generate a unique tracking number (verify no collision in Firestore)
+      let trackingNo = generateRecoveryTrackingNumber();
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const existing = await findSupportTicketByTrackingNumber(trackingNo);
+        if (!existing) break;
+        trackingNo = generateRecoveryTrackingNumber();
+      }
+
+      const fullMsg = `ACCOUNT RECOVERY REQUEST (Forgot Login ID)\n\n• Tracking Number: ${trackingNo}\n• Trader Name: ${recoveryName.trim()}\n• Contact Info: ${recoveryContact.trim()}\n• Account Details / History: ${recoveryDetails.trim() || "Not provided"}\n• Request Time: ${new Date().toLocaleString()}`;
 
       await createSupportMessage(
         "guest_recovery_" + Date.now(),
         recoveryContact.trim(),
         recoveryName.trim(),
-        "🔑 FORGOT LOGIN ID / ACCOUNT RECOVERY",
-        fullMsg
+        `🔑 FORGOT LOGIN ID [${trackingNo}]`,
+        fullMsg,
+        trackingNo
       );
 
-      setRecoverySuccessMsg("✅ Recovery Request Sent to Admin! Admin will review your account details in the Support panel and assist you.");
+      setRecoveryTrackingNumber(trackingNo);
+      setSavedRecentTrackingNo(trackingNo);
+      setTrackInput(trackingNo);
+      try {
+        localStorage.setItem("last_recovery_tracking_id", trackingNo);
+      } catch {
+        // ignore storage errors
+      }
+      setRecoverySuccessMsg("✅ Recovery Request Sent to Admin! Save your unique Tracking Number below to check Admin's reply anytime.");
       setRecoveryName("");
       setRecoveryContact("");
       setRecoveryDetails("");
@@ -307,6 +347,55 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
       setRecoveryError(err.message || "Failed to submit support request. Please try again.");
     } finally {
       setIsSubmittingRecovery(false);
+    }
+  };
+
+  const handleTrackRecoveryTicket = async (e?: React.FormEvent, explicitCode?: string) => {
+    if (e) e.preventDefault();
+    const queryCode = (explicitCode !== undefined ? explicitCode : trackInput).trim();
+    if (!queryCode) {
+      setTrackLookupError("Please enter your Tracking Number (e.g. REC-482917).");
+      setTrackedTicket(null);
+      return;
+    }
+
+    setIsTrackingLookup(true);
+    setTrackLookupError("");
+    try {
+      const found = await findSupportTicketByTrackingNumber(queryCode);
+      if (!found) {
+        setTrackedTicket(null);
+        setTrackLookupError("No recovery request found for this Tracking Number. Please double-check and try again.");
+      } else {
+        setTrackedTicket(found);
+        if (found.trackingNumber) {
+          setTrackInput(found.trackingNumber);
+        }
+      }
+    } catch (err: any) {
+      setTrackLookupError(err.message || "Unable to fetch tracking status. Please try again.");
+    } finally {
+      setIsTrackingLookup(false);
+    }
+  };
+
+  const handleCopyTracking = (val: string) => {
+    try {
+      navigator.clipboard.writeText(val);
+      setCopiedTrackingNo(true);
+      setTimeout(() => setCopiedTrackingNo(false), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleCopyReplyText = (val: string, key: string) => {
+    try {
+      navigator.clipboard.writeText(val);
+      setCopiedReplyIdx(key);
+      setTimeout(() => setCopiedReplyIdx(null), 2000);
+    } catch {
+      // ignore clipboard errors
     }
   };
 
@@ -687,7 +776,7 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
       {/* Forgot Login ID / Account Recovery Support Modal */}
       {showForgotLoginModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fade-in">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-md w-full p-6 shadow-2xl relative flex flex-col gap-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto p-6 shadow-2xl relative flex flex-col gap-4">
             {/* Modal Header */}
             <div className="flex justify-between items-start border-b border-slate-100 dark:border-slate-800 pb-3">
               <div className="flex items-center gap-2.5">
@@ -713,106 +802,387 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
               </button>
             </div>
 
-            {/* Description Card */}
-            <div className="bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200/60 dark:border-amber-900/40 rounded-xl p-3 text-[11px] text-amber-900 dark:text-amber-300 leading-relaxed font-medium">
-              💡 <strong>Account Recovery Note:</strong> अगर आप अपनी पंजीकृत ईमेल / आईडी भूल गए हैं, तो नीचे अपना नाम, मोबाइल/संपर्क नंबर और खाता विवरण (जैसे वॉलेट बैलेंस या डिपॉजिट जानकारी) दर्ज करके एडमिन को भेजें। एडमिन आपके खाते की जांच करके तुरंत सहायता करेगा।
+            {/* 2-Tab Switcher: New Request vs Track Admin Reply */}
+            <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 rounded-2xl">
+              <button
+                type="button"
+                onClick={() => setForgotModalTab("request")}
+                className={`py-2 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                  forgotModalTab === "request"
+                    ? "bg-amber-600 text-white shadow-xs"
+                    : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                }`}
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span>New Request</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setForgotModalTab("track");
+                  if (!trackInput && savedRecentTrackingNo) {
+                    setTrackInput(savedRecentTrackingNo);
+                  }
+                }}
+                className={`py-2 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                  forgotModalTab === "track"
+                    ? "bg-indigo-600 text-white shadow-xs"
+                    : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                }`}
+              >
+                <Search className="h-3.5 w-3.5" />
+                <span>Track Admin Reply</span>
+              </button>
             </div>
 
-            {recoverySuccessMsg ? (
-              <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 text-emerald-900 dark:text-emerald-200 rounded-2xl p-4 flex flex-col gap-3 items-center text-center my-2">
-                <div className="p-3 bg-emerald-100 dark:bg-emerald-950/80 text-emerald-600 dark:text-emerald-400 rounded-full">
-                  <CheckCircle2 className="h-6 w-6" />
+            {forgotModalTab === "request" ? (
+              <>
+                {/* Description Card */}
+                <div className="bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200/60 dark:border-amber-900/40 rounded-xl p-3 text-[11px] text-amber-900 dark:text-amber-300 leading-relaxed font-medium">
+                  💡 <strong>Account Recovery Note:</strong> अगर आप अपनी पंजीकृत ईमेल / आईडी भूल गए हैं, तो नीचे अपना नाम, मोबाइल/संपर्क नंबर और खाता विवरण दर्ज करके एडमिन को भेजें। आपको एक <strong>Unique Tracking Number</strong> मिलेगा जिससे आप <strong>Track Admin Reply</strong> में एडमिन का जवाब देख सकते हैं।
                 </div>
-                <p className="text-xs font-bold leading-relaxed">
-                  {recoverySuccessMsg}
-                </p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Your request is logged in the Admin Support panel. You can close this window now.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setShowForgotLoginModal(false)}
-                  className="mt-2 px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition-all shadow-xs cursor-pointer"
-                >
-                  Close Help Window
-                </button>
-              </div>
+
+                {recoverySuccessMsg ? (
+                  <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 text-emerald-900 dark:text-emerald-200 rounded-2xl p-4 flex flex-col gap-3 items-center text-center my-1">
+                    <div className="p-2.5 bg-emerald-100 dark:bg-emerald-950/80 text-emerald-600 dark:text-emerald-400 rounded-full">
+                      <CheckCircle2 className="h-6 w-6" />
+                    </div>
+                    <p className="text-xs font-bold leading-relaxed">
+                      {recoverySuccessMsg}
+                    </p>
+
+                    {recoveryTrackingNumber && (
+                      <div className="w-full p-3.5 bg-white dark:bg-slate-950 border-2 border-dashed border-amber-400/80 dark:border-amber-600/70 rounded-2xl flex flex-col items-center gap-2">
+                        <span className="text-[10px] font-extrabold uppercase tracking-widest text-amber-600 dark:text-amber-400">
+                          Your Unique Tracking Number
+                        </span>
+                        <div className="text-2xl font-mono font-black tracking-widest text-slate-900 dark:text-white select-all">
+                          {recoveryTrackingNumber}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyTracking(recoveryTrackingNumber)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-amber-100 hover:bg-amber-200 dark:bg-amber-950/80 dark:hover:bg-amber-900 text-amber-800 dark:text-amber-200 rounded-xl text-[11px] font-bold transition-colors cursor-pointer"
+                        >
+                          {copiedTrackingNo ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                              <span>Tracking Number Copied!</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" />
+                              <span>Copy Tracking Number</span>
+                            </>
+                          )}
+                        </button>
+                        <p className="text-[10.5px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                          इस नंबर को सेव या स्क्रीनशॉट कर लें। इसी से <strong>Track Admin Reply</strong> में एडमिन का रिप्लाई दिखेगा।
+                        </p>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap gap-2 w-full pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setForgotModalTab("track");
+                          if (recoveryTrackingNumber) {
+                            setTrackInput(recoveryTrackingNumber);
+                            handleTrackRecoveryTicket(undefined, recoveryTrackingNumber);
+                          }
+                        }}
+                        className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition-all shadow-xs cursor-pointer flex items-center justify-center gap-1.5"
+                      >
+                        <Search className="h-3.5 w-3.5" />
+                        <span>Check Admin Reply</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecoverySuccessMsg("");
+                          setRecoveryTrackingNumber("");
+                          setShowForgotLoginModal(false);
+                        }}
+                        className="px-4 py-2.5 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-bold rounded-xl text-xs hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <form onSubmit={handleForgotLoginSubmit} className="space-y-3.5">
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
+                        Your Full Name (आपका नाम) *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={recoveryName}
+                        onChange={(e) => setRecoveryName(e.target.value)}
+                        placeholder="e.g. Ramesh Kumar"
+                        className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500 font-medium"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
+                        Contact Phone Number or Email (संपर्क नंबर / ईमेल) *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={recoveryContact}
+                        onChange={(e) => setRecoveryContact(e.target.value)}
+                        placeholder="e.g. 9876543210 or alternate@gmail.com"
+                        className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500 font-medium"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
+                        Account Details / History (खाता विवरण / UTR या बैलेंस)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={recoveryDetails}
+                        onChange={(e) => setRecoveryDetails(e.target.value)}
+                        placeholder="e.g. Registered around 10 July, balance approx ₹500, deposited via UPI Ref 41829..."
+                        className="w-full px-3.5 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500 font-medium resize-none"
+                      />
+                    </div>
+
+                    {recoveryError && (
+                      <p className="text-[11px] font-semibold text-rose-500 dark:text-rose-400 bg-rose-50/50 dark:bg-rose-950/20 px-3 py-2 rounded-xl border border-rose-100 dark:border-rose-900/40">
+                        {recoveryError}
+                      </p>
+                    )}
+
+                    <div className="flex gap-2.5 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowForgotLoginModal(false)}
+                        className="flex-1 py-2.5 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 text-xs font-bold rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800 active:scale-[0.97] transition-all cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isSubmittingRecovery}
+                        className="flex-1 py-2.5 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-500 hover:to-amber-600 text-white text-xs font-bold rounded-xl active:scale-[0.97] transition-all cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5 shadow-md"
+                      >
+                        {isSubmittingRecovery ? (
+                          <span className="flex items-center gap-1">
+                            <span className="h-3 w-3 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                            Sending...
+                          </span>
+                        ) : (
+                          <>
+                            <Send className="h-3.5 w-3.5" />
+                            <span>Send to Admin</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </>
             ) : (
-              <form onSubmit={handleForgotLoginSubmit} className="space-y-3.5">
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
-                    Your Full Name (आपका नाम) *
+              /* TAB 2: TRACK ADMIN REPLY BY UNIQUE TRACKING NUMBER */
+              <div className="space-y-3.5">
+                <form onSubmit={handleTrackRecoveryTicket} className="space-y-2.5">
+                  <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
+                    Enter Your Tracking Number (ट्रैकिंग नंबर डालें)
                   </label>
-                  <input
-                    type="text"
-                    required
-                    value={recoveryName}
-                    onChange={(e) => setRecoveryName(e.target.value)}
-                    placeholder="e.g. Ramesh Kumar"
-                    className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500 font-medium"
-                  />
-                </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={trackInput}
+                      onChange={(e) => setTrackInput(e.target.value.toUpperCase())}
+                      placeholder="e.g. REC-482917"
+                      className="flex-1 px-3.5 py-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-mono font-bold tracking-wider uppercase text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isTrackingLookup}
+                      className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer flex items-center gap-1.5 shrink-0"
+                    >
+                      {isTrackingLookup ? (
+                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Search className="h-3.5 w-3.5" />
+                      )}
+                      <span>Check</span>
+                    </button>
+                  </div>
 
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
-                    Contact Phone Number or Email (संपर्क नंबर / ईमेल) *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={recoveryContact}
-                    onChange={(e) => setRecoveryContact(e.target.value)}
-                    placeholder="e.g. 9876543210 or alternate@gmail.com"
-                    className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500 font-medium"
-                  />
-                </div>
+                  {savedRecentTrackingNo && (
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <span className="text-slate-400">Saved on this device:</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTrackInput(savedRecentTrackingNo);
+                          handleTrackRecoveryTicket(undefined, savedRecentTrackingNo);
+                        }}
+                        className="px-2 py-0.5 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-800 rounded-lg font-mono font-bold hover:bg-indigo-100 dark:hover:bg-indigo-900/60 cursor-pointer"
+                      >
+                        {savedRecentTrackingNo}
+                      </button>
+                    </div>
+                  )}
+                </form>
 
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">
-                    Account Details / History (खाता विवरण / UTR या बैलेंस)
-                  </label>
-                  <textarea
-                    rows={2}
-                    value={recoveryDetails}
-                    onChange={(e) => setRecoveryDetails(e.target.value)}
-                    placeholder="e.g. Registered around 10 July, balance approx ₹500, deposited via UPI Ref 41829..."
-                    className="w-full px-3.5 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500 font-medium resize-none"
-                  />
-                </div>
-
-                {recoveryError && (
-                  <p className="text-[11px] font-semibold text-rose-500 dark:text-rose-400 bg-rose-50/50 dark:bg-rose-950/20 px-3 py-2 rounded-xl border border-rose-100 dark:border-rose-900/40">
-                    {recoveryError}
+                {trackLookupError && (
+                  <p className="text-[11px] font-semibold text-rose-500 dark:text-rose-400 bg-rose-50/60 dark:bg-rose-950/20 px-3 py-2.5 rounded-xl border border-rose-200/60 dark:border-rose-900/40">
+                    {trackLookupError}
                   </p>
                 )}
 
-                <div className="flex gap-2.5 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowForgotLoginModal(false)}
-                    className="flex-1 py-2.5 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 text-xs font-bold rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800 active:scale-[0.97] transition-all cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={isSubmittingRecovery}
-                    className="flex-1 py-2.5 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-500 hover:to-amber-600 text-white text-xs font-bold rounded-xl active:scale-[0.97] transition-all cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5 shadow-md"
-                  >
-                    {isSubmittingRecovery ? (
-                      <span className="flex items-center gap-1">
-                        <span className="h-3 w-3 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-                        Sending...
-                      </span>
-                    ) : (
-                      <>
-                        <Send className="h-3.5 w-3.5" />
-                        <span>Send to Admin</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              </form>
+                {trackedTicket && (() => {
+                  const adminReplies = Array.isArray(trackedTicket.thread)
+                    ? trackedTicket.thread.filter((t) => t && t.sender === "ADMIN" && t.text)
+                    : [];
+                  const hasAdminReply = adminReplies.length > 0 || Boolean(trackedTicket.adminReply);
+
+                  return (
+                    <div className="p-4 bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 rounded-2xl space-y-3">
+                      <div className="flex items-center justify-between gap-2 flex-wrap pb-2.5 border-b border-slate-200/80 dark:border-slate-800">
+                        <div>
+                          <span className="text-[10px] font-bold uppercase text-slate-400 block">
+                            Tracking ID
+                          </span>
+                          <span className="text-xs font-mono font-black text-indigo-600 dark:text-indigo-400">
+                            {trackedTicket.trackingNumber || trackInput}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${
+                              trackedTicket.status === "RESOLVED"
+                                ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+                                : trackedTicket.status === "IN_PROGRESS"
+                                  ? "bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300"
+                                  : "bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300"
+                            }`}
+                          >
+                            {trackedTicket.status === "RESOLVED"
+                              ? "Resolved"
+                              : trackedTicket.status === "IN_PROGRESS"
+                                ? "In Progress"
+                                : "Pending Review"}
+                          </span>
+
+                          <button
+                            type="button"
+                            onClick={() => handleTrackRecoveryTicket(undefined, trackedTicket.trackingNumber || trackInput)}
+                            disabled={isTrackingLookup}
+                            className="p-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-indigo-400 rounded-lg text-slate-500 hover:text-indigo-600 dark:text-slate-400 cursor-pointer"
+                            title="Refresh Admin Reply"
+                          >
+                            <RefreshCw className={`h-3.5 w-3.5 ${isTrackingLookup ? "animate-spin" : ""}`} />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between">
+                        <span>Name: <strong className="text-slate-800 dark:text-slate-200">{trackedTicket.userName || "Trader"}</strong></span>
+                        <span className="font-mono text-[10px]">
+                          {trackedTicket.createdAt ? new Date(trackedTicket.createdAt).toLocaleDateString() : ""}
+                        </span>
+                      </div>
+
+                      {/* Admin Reply Display */}
+                      {hasAdminReply ? (
+                        <div className="space-y-2.5">
+                          <div className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 text-[11px] font-extrabold uppercase tracking-wider">
+                            <ShieldCheck className="h-4 w-4 shrink-0" />
+                            <span>Admin Reply Received</span>
+                          </div>
+
+                          {adminReplies.length > 0 ? (
+                            adminReplies.map((reply, idx) => (
+                              <div
+                                key={reply.id || idx}
+                                className="p-3 bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 rounded-xl space-y-2"
+                              >
+                                <div className="flex items-center justify-between gap-2 text-[10px] text-emerald-700 dark:text-emerald-300 font-bold">
+                                  <span>{reply.senderName || "Support Admin"}</span>
+                                  <div className="flex items-center gap-2">
+                                    {reply.timestamp && (
+                                      <span className="font-mono font-normal opacity-80">
+                                        {new Date(reply.timestamp).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}
+                                      </span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyReplyText(reply.text, String(reply.id || idx))}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-emerald-200/70 dark:bg-emerald-900/70 rounded text-[10px] font-bold cursor-pointer"
+                                    >
+                                      {copiedReplyIdx === String(reply.id || idx) ? (
+                                        <>
+                                          <Check className="h-2.5 w-2.5" />
+                                          <span>Copied</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="h-2.5 w-2.5" />
+                                          <span>Copy</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                                <p className="text-xs text-slate-900 dark:text-slate-100 whitespace-pre-wrap leading-relaxed font-medium select-text">
+                                  {reply.text}
+                                </p>
+                              </div>
+                            ))
+                          ) : (
+                            <div className="p-3 bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 rounded-xl space-y-2">
+                              <div className="flex items-center justify-between gap-2 text-[10px] text-emerald-700 dark:text-emerald-300 font-bold">
+                                <span>Support Admin</span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyReplyText(trackedTicket.adminReply || "", "single")}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-emerald-200/70 dark:bg-emerald-900/70 rounded text-[10px] font-bold cursor-pointer"
+                                >
+                                  {copiedReplyIdx === "single" ? (
+                                    <>
+                                      <Check className="h-2.5 w-2.5" />
+                                      <span>Copied</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-2.5 w-2.5" />
+                                      <span>Copy</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                              <p className="text-xs text-slate-900 dark:text-slate-100 whitespace-pre-wrap leading-relaxed font-medium select-text">
+                                {trackedTicket.adminReply}
+                              </p>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="p-3.5 bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200/80 dark:border-amber-900/50 rounded-xl flex items-start gap-2.5">
+                          <Clock className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                          <div className="text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
+                            <p className="font-bold">Waiting for Admin Reply...</p>
+                            <p className="opacity-85 mt-0.5">
+                              आपकी रिक्वेस्ट एडमिन को मिल गई है। कृपया थोड़ी देर बाद <strong>Refresh</strong> बटन दबाकर एडमिन का रिप्लाई चेक करें।
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
             )}
           </div>
         </div>

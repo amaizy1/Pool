@@ -192,6 +192,7 @@ export const SupportTab: React.FC<SupportTabProps> = ({
       msg.userEmail,
       msg.userId,
       msg.id,
+      msg.trackingNumber,
       msg.subject,
       msg.message,
       msg.lastReplyText
@@ -805,6 +806,11 @@ export const SupportTab: React.FC<SupportTabProps> = ({
                       <span className="px-2 py-0.5 rounded-md text-[9px] font-black uppercase bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 truncate max-w-[170px]">
                         {safeStr(msg.subject, "General Support") || "General Support"}
                       </span>
+                      {msg.trackingNumber && (
+                        <span className="px-1.5 py-0.5 rounded-md text-[9px] font-mono font-black bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 border border-amber-300/60 dark:border-amber-800">
+                          {msg.trackingNumber}
+                        </span>
+                      )}
                       <span className="text-[9px] font-mono text-slate-400">
                         #{safeTicketId.slice(-5)}
                       </span>

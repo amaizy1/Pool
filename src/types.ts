@@ -451,6 +451,7 @@ export interface SupportMessage {
   lastReplyText?: string;
   lastReplyAt?: string;
   priority?: "LOW" | "NORMAL" | "HIGH" | "URGENT";
+  trackingNumber?: string;
 }
 
 export const DEFAULT_LIMITS_POLICY_NOTE = 
