@@ -298,6 +298,7 @@ export interface WithdrawalField {
   placeholder?: string;
   required?: boolean;
   type?: "text" | "number";
+  category?: string;
 }
 
 export interface PaymentGateway {

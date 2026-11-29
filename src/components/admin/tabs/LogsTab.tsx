@@ -1,16 +1,58 @@
-import React, { useState, useEffect } from "react";
-import { AdminAuditLog } from "../../../types";
+import React, { useState, useEffect, useMemo } from "react";
+import { AdminAuditLog, AdminUserAccount } from "../../../types";
 import { ShieldCheck, Search } from "lucide-react";
 import { subscribeAdminAuditLogs } from "../../../firebaseService";
 
 interface LogsTabProps {
   onTriggerNotification?: (message: string, type: "success" | "info" | "error") => void;
+  currentAdminAccount?: AdminUserAccount | null;
+  adminAccounts?: AdminUserAccount[];
 }
 
-export const LogsTab: React.FC<LogsTabProps> = ({ onTriggerNotification }) => {
+export const LogsTab: React.FC<LogsTabProps> = ({
+  onTriggerNotification,
+  currentAdminAccount = null,
+  adminAccounts = [],
+}) => {
   const [logs, setLogs] = useState<AdminAuditLog[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [filterAction, setFilterAction] = useState("all");
+
+  const isPrivilegedAdmin =
+    currentAdminAccount?.role === "OWNER" ||
+    currentAdminAccount?.role === "SUPER_ADMIN" ||
+    Boolean(currentAdminAccount?.isOwnerImmutable);
+
+  const protectedAdminEmails = useMemo(() => {
+    const set = new Set<string>(["amaizy1@gmail.com"]);
+    adminAccounts.forEach((acc) => {
+      if ((acc.role === "OWNER" || acc.role === "SUPER_ADMIN" || acc.isOwnerImmutable) && acc.email) {
+        set.add(acc.email.trim().toLowerCase());
+      }
+    });
+    return set;
+  }, [adminAccounts]);
+
+  const formatVisibleAdmin = (email?: string, role?: string): string => {
+    if (isPrivilegedAdmin) return email || "Admin";
+    const clean = (email || "").trim().toLowerCase();
+    if (role === "OWNER" || role === "SUPER_ADMIN" || (clean && protectedAdminEmails.has(clean))) {
+      return "System Admin";
+    }
+    return email || "Admin";
+  };
+
+  const redactAdminEmails = (text?: string): string => {
+    if (!text) return "";
+    if (isPrivilegedAdmin) return text;
+    let sanitized = text;
+    protectedAdminEmails.forEach((adminMail) => {
+      if (!adminMail) return;
+      const escaped = adminMail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      sanitized = sanitized.replace(new RegExp(escaped, "gi"), "System Admin");
+    });
+    return sanitized;
+  };
 
   useEffect(() => {
     const unsub = subscribeAdminAuditLogs((fetched) => {
@@ -26,8 +68,8 @@ export const LogsTab: React.FC<LogsTabProps> = ({ onTriggerNotification }) => {
     if (filterAction !== "all" && actionName !== filterAction) return false;
     if (searchQuery) {
       const q = searchQuery.toLowerCase();
-      const matchAdmin = (log.adminEmail || "").toLowerCase().includes(q);
-      const matchDetails = (log.details || "").toLowerCase().includes(q);
+      const matchAdmin = formatVisibleAdmin(log.adminEmail, log.role).toLowerCase().includes(q);
+      const matchDetails = redactAdminEmails(log.details || "").toLowerCase().includes(q);
       const matchAction = actionName.toLowerCase().includes(q);
       if (!matchAdmin && !matchDetails && !matchAction) return false;
     }
@@ -106,7 +148,7 @@ export const LogsTab: React.FC<LogsTabProps> = ({ onTriggerNotification }) => {
                       {new Date(log.timestamp).toLocaleString()}
                     </td>
                     <td className="p-3 font-semibold text-slate-900 dark:text-slate-100">
-                      {log.adminEmail || "Admin"}
+                      {formatVisibleAdmin(log.adminEmail, log.role)}
                     </td>
                     <td className="p-3">
                       <span className="px-2 py-0.5 rounded-full font-bold uppercase text-[9px] bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200">
@@ -114,7 +156,7 @@ export const LogsTab: React.FC<LogsTabProps> = ({ onTriggerNotification }) => {
                       </span>
                     </td>
                     <td className="p-3 text-slate-800 dark:text-slate-200">
-                      {log.details || log.targetUserOrId || log.targetUserId || "-"}
+                      {redactAdminEmails(log.details || log.targetUserOrId || log.targetUserId || "-")}
                     </td>
                     <td className="p-3">
                       <span className={`px-2 py-0.5 rounded-full font-semibold uppercase text-[10px] ${

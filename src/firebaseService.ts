@@ -2352,9 +2352,10 @@ export const DEFAULT_WITHDRAWAL_FIELDS: WithdrawalField[] = [
   {
     id: "upi_id",
     label: "UPI ID / VPA Address",
-    placeholder: "e.g. user@upi, 9876543210@paytm",
-    required: true,
+    placeholder: "e.g. user@upi, 9876543210@paytm (Optional)",
+    required: false,
     type: "text",
+    category: "India / UPI",
   },
   {
     id: "account_name",
@@ -2362,6 +2363,7 @@ export const DEFAULT_WITHDRAWAL_FIELDS: WithdrawalField[] = [
     placeholder: "e.g. Rahul Sharma",
     required: true,
     type: "text",
+    category: "General",
   },
   {
     id: "bank_account",
@@ -2369,6 +2371,7 @@ export const DEFAULT_WITHDRAWAL_FIELDS: WithdrawalField[] = [
     placeholder: "e.g. 50100234567890",
     required: false,
     type: "text",
+    category: "Bank",
   },
   {
     id: "ifsc_code",
@@ -2376,6 +2379,7 @@ export const DEFAULT_WITHDRAWAL_FIELDS: WithdrawalField[] = [
     placeholder: "e.g. HDFC Bank, HDFC0001234",
     required: false,
     type: "text",
+    category: "Bank",
   },
   {
     id: "phone_number",
@@ -2383,6 +2387,7 @@ export const DEFAULT_WITHDRAWAL_FIELDS: WithdrawalField[] = [
     placeholder: "e.g. 9876543210",
     required: false,
     type: "text",
+    category: "India / UPI",
   }
 ];
 
@@ -2391,22 +2396,23 @@ export const DEFAULT_WITHDRAWAL_FIELDS: WithdrawalField[] = [
  */
 export function subscribeWithdrawalFields(callback: (fields: WithdrawalField[]) => void) {
   const paymentRef = doc(db, "app_settings", "payment_details");
-  let active = true;
-  getDoc(paymentRef).then((snapshot) => {
-    if (!active) return;
-    if (snapshot.exists()) {
-      const data = snapshot.data();
-      if (Array.isArray(data.withdrawalFields) && data.withdrawalFields.length > 0) {
-        callback(data.withdrawalFields);
-        return;
+  return onSnapshot(
+    paymentRef,
+    (snapshot) => {
+      if (snapshot.exists()) {
+        const data = snapshot.data();
+        if (Array.isArray(data.withdrawalFields) && data.withdrawalFields.length > 0) {
+          callback(data.withdrawalFields);
+          return;
+        }
       }
+      callback(DEFAULT_WITHDRAWAL_FIELDS);
+    },
+    (err) => {
+      console.warn("Notice listening to withdrawal fields:", err);
+      callback(DEFAULT_WITHDRAWAL_FIELDS);
     }
-    callback(DEFAULT_WITHDRAWAL_FIELDS);
-  }).catch((err) => {
-    console.warn("Notice fetching withdrawal fields:", err);
-    callback(DEFAULT_WITHDRAWAL_FIELDS);
-  });
-  return () => { active = false; };
+  );
 }
 
 /**

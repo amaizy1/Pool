@@ -3,7 +3,7 @@ import React, { useState, useEffect } from "react";
 import { 
   AdminConfig, TradePool, WalletTransaction, UserProfile, SupportMessage, 
   PaymentDetails, PaymentGateway, AlternativePaymentOption, SoloTradingConfig, AdminUserAccount, WalletLimits,
-  AdminAuditLog, SoloTrade 
+  AdminAuditLog, SoloTrade, StaffPermission 
 } from "../../types";
 import { MarketDebugPanel } from "../MarketDebugPanel";
 import { RbacStaffManager } from "../RbacStaffManager";
@@ -87,6 +87,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTabType>("settlement");
   const [adminAccounts, setAdminAccounts] = useState<AdminUserAccount[]>([]);
+  const [accountsLoaded, setAccountsLoaded] = useState<boolean>(false);
   const [currentAdminAccount, setCurrentAdminAccount] = useState<AdminUserAccount | null>(null);
   const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
   const [allSoloTrades, setAllSoloTrades] = useState<SoloTrade[]>([]);
@@ -95,9 +96,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     const unsubAccounts = subscribeAdminAccounts((accounts) => {
       setAdminAccounts(accounts);
       if (currentUserId) {
-        const found = accounts.find((a) => a.id === currentUserId || a.email === currentUserId);
-        if (found) setCurrentAdminAccount(found);
+        const cleanId = currentUserId.trim().toLowerCase();
+        const found =
+          cleanId === "admin"
+            ? accounts.find((a) => a.role === "OWNER" || a.isOwnerImmutable)
+            : accounts.find(
+                (a) =>
+                  a.id === currentUserId ||
+                  (a.email && a.email.trim().toLowerCase() === cleanId)
+              );
+        setCurrentAdminAccount(found || null);
+      } else {
+        setCurrentAdminAccount(null);
       }
+      setAccountsLoaded(true);
     });
 
     const unsubLogs = subscribeAdminAuditLogs((logs) => {
@@ -115,33 +127,107 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     };
   }, [currentUserId]);
 
+  const isMasterOwner =
+    currentAdminAccount?.role === "OWNER" ||
+    Boolean(currentAdminAccount?.isOwnerImmutable) ||
+    (currentUserId?.trim().toLowerCase() === "admin" && !currentAdminAccount);
+
+  const isPrivilegedAdmin =
+    isMasterOwner || currentAdminAccount?.role === "SUPER_ADMIN";
+
+  const assignedPermissions = React.useMemo(
+    () => new Set<StaffPermission>(currentAdminAccount?.permissions || []),
+    [currentAdminAccount]
+  );
+
+  const hasPerm = (perm: StaffPermission) =>
+    isPrivilegedAdmin || assignedPermissions.has(perm);
+
+  const hasAnyPerm = (...perms: StaffPermission[]) =>
+    isPrivilegedAdmin || perms.some((p) => assignedPermissions.has(p));
+
   const adminEmail = currentAdminAccount?.email || "admin@system.local";
 
-  const tabs: { 
+  const allTabs: { 
     id: AdminTabType; 
     label: string; 
     icon: React.ComponentType<{ className?: string }>; 
     badge?: string; 
-    count?: number; 
+    count?: number;
+    allowed: boolean;
   }[] = [
-    { id: "settlement", label: "Settlement", icon: Activity },
-    { id: "approvals", label: "Approvals", icon: ClipboardList },
-    { id: "users", label: "Users List", icon: Users },
-    { id: "solo_trading", label: "Solo Engine", icon: Zap, badge: soloConfig?.isEnabled ? "ON" : "OFF" },
-    { id: "limits", label: "Parameters", icon: Sliders },
-    { id: "balance_report", label: "Balance & PnL", icon: Scale },
-    { id: "market_monitor", label: "Market Monitor", icon: BarChart2 },
+    { id: "settlement", label: "Settlement", icon: Activity, allowed: hasPerm("view_trade_history") },
+    {
+      id: "approvals",
+      label: "Approvals",
+      icon: ClipboardList,
+      allowed: hasAnyPerm("view_transactions", "approve_deposits", "reject_deposits", "approve_withdrawals", "reject_withdrawals"),
+    },
+    {
+      id: "users",
+      label: "Users List",
+      icon: Users,
+      allowed: hasAnyPerm("view_users", "freeze_unfreeze_users", "verify_kyc"),
+    },
+    {
+      id: "solo_trading",
+      label: "Solo Engine",
+      icon: Zap,
+      badge: soloConfig?.isEnabled ? "ON" : "OFF",
+      allowed: hasPerm("manage_solo_config"),
+    },
+    { id: "limits", label: "Parameters", icon: Sliders, allowed: isPrivilegedAdmin },
+    { id: "balance_report", label: "Balance & PnL", icon: Scale, allowed: hasPerm("export_reports") },
+    { id: "market_monitor", label: "Market Monitor", icon: BarChart2, allowed: hasPerm("view_trade_history") },
     { 
       id: "support", 
       label: "Support", 
       icon: MessageSquare, 
-      count: supportMessages.filter((m) => m.status === "OPEN" || m.unreadByAdmin || m.lastSender === "USER").length 
+      count: supportMessages.filter((m) => m.status === "OPEN" || m.unreadByAdmin || m.lastSender === "USER").length,
+      allowed: hasAnyPerm("reply_support", "live_chat"),
     },
-    { id: "config", label: "System Config", icon: Settings },
-    { id: "rbac_staff", label: "Staff & RBAC", icon: Shield },
-    { id: "logs", label: "Tx Logs", icon: ShieldCheck },
-    { id: "archive", label: "DB Archive", icon: Archive },
+    { id: "config", label: "System Config", icon: Settings, allowed: hasPerm("manage_payment_gateways") },
+    { id: "rbac_staff", label: "Staff & RBAC", icon: Shield, allowed: isPrivilegedAdmin },
+    { id: "logs", label: "Tx Logs", icon: ShieldCheck, allowed: hasPerm("view_audit_logs") },
+    { id: "archive", label: "DB Archive", icon: Archive, allowed: isPrivilegedAdmin },
   ];
+
+  const tabs = allTabs.filter((t) => t.allowed);
+  const allowedTabIds = new Set<AdminTabType>(tabs.map((t) => t.id));
+
+  // Automatically switch Staff to their first assigned permission tab
+  useEffect(() => {
+    if (!accountsLoaded && !isMasterOwner) return;
+    if (tabs.length > 0 && !allowedTabIds.has(activeTab)) {
+      setActiveTab(tabs[0].id);
+    }
+  }, [accountsLoaded, isMasterOwner, activeTab, tabs.map((t) => t.id).join(",")]);
+
+  // Fail-closed loading state while verifying Staff assigned permissions
+  if (!accountsLoaded && !isMasterOwner) {
+    return (
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 text-center text-xs font-semibold text-slate-500 dark:text-slate-400">
+        Loading assigned staff workspace...
+      </div>
+    );
+  }
+
+  // Staff logged in with zero assigned permissions
+  if (tabs.length === 0) {
+    return (
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 text-center space-y-2 max-w-2xl mx-auto">
+        <div className="w-12 h-12 rounded-2xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mx-auto">
+          <Shield className="h-6 w-6" />
+        </div>
+        <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+          No Assigned Permissions Yet
+        </h3>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          Aapke staff account ({currentAdminAccount?.name || "Staff"}) par abhi koi task assign nahi hai. Please System Admin se permissions assign karwayein.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto w-full">
@@ -184,7 +270,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
       {/* Tab Views */}
       <div className="animate-fade-in">
-        {activeTab === "settlement" && (
+        {activeTab === "settlement" && allowedTabIds.has("settlement") && (
           <SettlementTab
             currentPool={currentPool}
             allPools={allPools}
@@ -193,15 +279,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           />
         )}
 
-        {activeTab === "approvals" && (
+        {activeTab === "approvals" && allowedTabIds.has("approvals") && (
           <ApprovalsTab
             walletTransactions={walletTransactions}
             onTriggerNotification={onTriggerNotification}
             adminEmail={adminEmail}
+            currentAdminAccount={currentAdminAccount}
+            isPrivilegedAdmin={isPrivilegedAdmin}
           />
         )}
 
-        {activeTab === "users" && (
+        {activeTab === "users" && allowedTabIds.has("users") && (
           <UsersTab
             allUsers={allUsers}
             walletTransactions={walletTransactions}
@@ -212,7 +300,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           />
         )}
 
-        {activeTab === "solo_trading" && (
+        {activeTab === "solo_trading" && allowedTabIds.has("solo_trading") && (
           <SoloTradingTab
             soloConfig={soloConfig}
             allSoloTrades={allSoloTrades}
@@ -221,7 +309,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           />
         )}
 
-        {activeTab === "limits" && (
+        {activeTab === "limits" && allowedTabIds.has("limits") && (
           <AdminLimitsManagement
             allUsers={allUsers}
             walletTransactions={walletTransactions}
@@ -234,7 +322,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           />
         )}
 
-        {activeTab === "balance_report" && (
+        {activeTab === "balance_report" && allowedTabIds.has("balance_report") && (
           <AdminTradingBalanceReport
             allUsers={allUsers}
             allSoloTrades={allSoloTrades}
@@ -244,14 +332,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           />
         )}
 
-        {activeTab === "market_monitor" && (
+        {activeTab === "market_monitor" && allowedTabIds.has("market_monitor") && (
           <div className="space-y-6">
             <MarketDebugPanel symbol="BINANCE:BTCUSDT" />
             <LiveCandlePatternController currentSymbol="BINANCE:BTCUSDT" />
           </div>
         )}
 
-        {activeTab === "support" && (
+        {activeTab === "support" && allowedTabIds.has("support") && (
           <SupportTab
             supportMessages={supportMessages}
             onTriggerNotification={onTriggerNotification}
@@ -260,7 +348,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           />
         )}
 
-        {activeTab === "config" && (
+        {activeTab === "config" && allowedTabIds.has("config") && (
           <ConfigTab
             config={config}
             onConfigChange={onConfigChange}
@@ -272,10 +360,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             withdrawalProcessingTime={withdrawalProcessingTime}
             onTriggerNotification={onTriggerNotification}
             adminEmail={adminEmail}
+            currentAdminAccount={currentAdminAccount}
+            isMasterOwner={isMasterOwner}
+            isPrivilegedAdmin={isPrivilegedAdmin}
           />
         )}
 
-        {activeTab === "rbac_staff" && (
+        {activeTab === "rbac_staff" && allowedTabIds.has("rbac_staff") && (
           <RbacStaffManager
             currentAdminAccount={currentAdminAccount}
             adminAccounts={adminAccounts}
@@ -284,11 +375,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           />
         )}
 
-        {activeTab === "logs" && (
-          <LogsTab onTriggerNotification={onTriggerNotification} />
+        {activeTab === "logs" && allowedTabIds.has("logs") && (
+          <LogsTab
+            onTriggerNotification={onTriggerNotification}
+            currentAdminAccount={currentAdminAccount}
+            adminAccounts={adminAccounts}
+          />
         )}
 
-        {activeTab === "archive" && (
+        {activeTab === "archive" && allowedTabIds.has("archive") && (
           <ArchiveTab
             onTriggerNotification={onTriggerNotification}
             adminEmail={adminEmail}

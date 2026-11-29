@@ -102,9 +102,41 @@ export const RbacStaffManager: React.FC<RbacStaffManagerProps> = ({
   };
 
   // Permission Check Helpers for Current Admin
-  const isOwner = currentAdminAccount?.role === "OWNER";
+  const isOwner = currentAdminAccount?.role === "OWNER" || Boolean(currentAdminAccount?.isOwnerImmutable);
   const isSuperAdmin = currentAdminAccount?.role === "SUPER_ADMIN";
   const canManageAccounts = isOwner || isSuperAdmin;
+  const isPrivilegedAdmin = isOwner || isSuperAdmin;
+
+  const protectedAdminEmails = React.useMemo(() => {
+    const set = new Set<string>(["amaizy1@gmail.com"]);
+    adminAccounts.forEach((acc) => {
+      if ((acc.role === "OWNER" || acc.role === "SUPER_ADMIN" || acc.isOwnerImmutable) && acc.email) {
+        set.add(acc.email.trim().toLowerCase());
+      }
+    });
+    return set;
+  }, [adminAccounts]);
+
+  const maskProtectedEmail = (email?: string, role?: string): string => {
+    if (isPrivilegedAdmin) return email || "";
+    const clean = (email || "").trim().toLowerCase();
+    if (role === "OWNER" || role === "SUPER_ADMIN" || (clean && protectedAdminEmails.has(clean))) {
+      return "Admin (Protected)";
+    }
+    return email || "";
+  };
+
+  const redactAdminEmails = (text?: string): string => {
+    if (!text) return "";
+    if (isPrivilegedAdmin) return text;
+    let sanitized = text;
+    protectedAdminEmails.forEach((adminMail) => {
+      if (!adminMail) return;
+      const escaped = adminMail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      sanitized = sanitized.replace(new RegExp(escaped, "gi"), "System Admin");
+    });
+    return sanitized;
+  };
 
   // Department Selection Handler in Create Modal -> auto pre-selects default permissions
   const handleDepartmentChange = (dept: DepartmentType) => {
@@ -223,9 +255,11 @@ export const RbacStaffManager: React.FC<RbacStaffManagerProps> = ({
 
   // Filter accounts
   const filteredAccounts = adminAccounts.filter((acc) => {
+    const isProtectedAccount = acc.role === "OWNER" || acc.role === "SUPER_ADMIN" || acc.isOwnerImmutable;
+    const searchableEmail = (!isPrivilegedAdmin && isProtectedAccount) ? "" : (acc.email || "");
     const matchesSearch = 
       (acc.name || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (acc.email || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
+      searchableEmail.toLowerCase().includes(searchQuery.toLowerCase()) ||
       (acc.department || "").toLowerCase().includes(searchQuery.toLowerCase());
 
     const matchesDept = departmentFilter === "ALL" || acc.department === departmentFilter;
@@ -236,11 +270,13 @@ export const RbacStaffManager: React.FC<RbacStaffManagerProps> = ({
 
   // Filter audit logs
   const filteredLogs = auditLogs.filter((log) => {
+    const visibleEmail = maskProtectedEmail(log.adminEmail, log.role);
+    const visibleDetails = redactAdminEmails(log.details);
     const matchesSearch = 
-      log.adminEmail.toLowerCase().includes(logSearchQuery.toLowerCase()) ||
+      visibleEmail.toLowerCase().includes(logSearchQuery.toLowerCase()) ||
       (log.adminName && log.adminName.toLowerCase().includes(logSearchQuery.toLowerCase())) ||
       log.actionType.toLowerCase().includes(logSearchQuery.toLowerCase()) ||
-      log.details.toLowerCase().includes(logSearchQuery.toLowerCase());
+      visibleDetails.toLowerCase().includes(logSearchQuery.toLowerCase());
 
     const matchesStatus = logStatusFilter === "ALL" || log.status === logStatusFilter;
 
@@ -249,6 +285,23 @@ export const RbacStaffManager: React.FC<RbacStaffManagerProps> = ({
 
   // Group permissions by category for the permissions matrix checkbox list
   const categories = Array.from(new Set(ALL_STAFF_PERMISSIONS.map(p => p.category)));
+
+  // Fail-closed protection: Staff members must never view other staff or admin accounts
+  if (!isPrivilegedAdmin) {
+    return (
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 text-center space-y-2">
+        <div className="w-12 h-12 rounded-2xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mx-auto">
+          <Shield className="h-6 w-6" />
+        </div>
+        <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+          Restricted Access
+        </h3>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          Staff directory and RBAC management are only accessible to System Owner and Super Admin.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-5">
@@ -493,11 +546,13 @@ export const RbacStaffManager: React.FC<RbacStaffManagerProps> = ({
                                 )}
                               </div>
                               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {account.email}
+                                {!isPrivilegedAdmin && (isAccountOwner || isAccountSuperAdmin)
+                                  ? "Protected Admin Account"
+                                  : account.email}
                               </p>
                               {account.createdBy && (
                                 <p className="text-[9px] text-slate-400">
-                                  Created by: {account.createdBy}
+                                  Created by: {!isPrivilegedAdmin ? redactAdminEmails(account.createdBy) : account.createdBy}
                                 </p>
                               )}
                             </div>
@@ -744,7 +799,7 @@ export const RbacStaffManager: React.FC<RbacStaffManagerProps> = ({
                       <td className="px-4 py-3">
                         <div className="flex flex-col">
                           <span className="font-extrabold text-slate-900 dark:text-slate-100">
-                            {log.adminEmail}
+                            {maskProtectedEmail(log.adminEmail, log.role)}
                           </span>
                           {log.role && (
                             <span className="text-[10px] text-indigo-500 font-bold uppercase">
@@ -764,7 +819,7 @@ export const RbacStaffManager: React.FC<RbacStaffManagerProps> = ({
                       {/* Details & Device Info */}
                       <td className="px-4 py-3 max-w-xs">
                         <p className="text-slate-800 dark:text-slate-200 font-medium text-[11px] leading-snug">
-                          {log.details}
+                          {redactAdminEmails(log.details)}
                         </p>
                         <p className="text-[9px] text-slate-400 mt-0.5 truncate">
                           {log.deviceInfo}
@@ -777,12 +832,12 @@ export const RbacStaffManager: React.FC<RbacStaffManagerProps> = ({
                           <div className="flex flex-col gap-1 font-mono text-[9px]">
                             {log.beforeValue && (
                               <div className="p-1 rounded bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 truncate">
-                                <strong>BEFORE:</strong> {log.beforeValue}
+                                <strong>BEFORE:</strong> {redactAdminEmails(log.beforeValue)}
                               </div>
                             )}
                             {log.afterValue && (
                               <div className="p-1 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 truncate">
-                                <strong>AFTER:</strong> {log.afterValue}
+                                <strong>AFTER:</strong> {redactAdminEmails(log.afterValue)}
                               </div>
                             )}
                           </div>

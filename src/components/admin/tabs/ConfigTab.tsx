@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { AdminConfig, PaymentDetails, PaymentGateway, AlternativePaymentOption, AlternativePaymentIconType } from "../../../types";
+import { AdminConfig, AdminUserAccount, PaymentDetails, PaymentGateway, AlternativePaymentOption, AlternativePaymentIconType, WithdrawalField } from "../../../types";
 import { 
   Sliders, Save, Clock, Key, Lock, Eye, EyeOff, ShieldCheck, 
   ShieldAlert, CheckCircle2, RefreshCw, KeyRound, Sparkles,
@@ -19,6 +19,9 @@ import {
   deletePaymentGateway,
   savePaymentNote,
   saveAlternativePaymentOptions,
+  subscribeWithdrawalFields,
+  saveWithdrawalFields,
+  DEFAULT_WITHDRAWAL_FIELDS,
   DEFAULT_BRANDING_SETTINGS,
   DEFAULT_FOOTER_TEXT,
   BrandingSettings
@@ -36,6 +39,9 @@ interface ConfigTabProps {
   withdrawalProcessingTime?: string;
   onTriggerNotification?: (message: string, type: "success" | "info" | "error") => void;
   adminEmail: string;
+  currentAdminAccount?: AdminUserAccount | null;
+  isMasterOwner?: boolean;
+  isPrivilegedAdmin?: boolean;
 }
 
 export const ConfigTab: React.FC<ConfigTabProps> = ({
@@ -48,8 +54,22 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
   depositProcessingTime = "10-30 minutes",
   withdrawalProcessingTime = "1-2 hours",
   onTriggerNotification,
-  adminEmail
+  adminEmail,
+  currentAdminAccount = null,
+  isMasterOwner = false,
+  isPrivilegedAdmin = false
 }) => {
+  // Only the System Owner can view or modify Master Admin Password & 6-Digit PIN
+  const canManageAdminCredentials =
+    isMasterOwner === true ||
+    currentAdminAccount?.role === "OWNER" ||
+    Boolean(currentAdminAccount?.isOwnerImmutable);
+
+  // Only Owner / Super Admin can modify global branding, footer, pool defaults & processing times
+  const canManageSystemSettings =
+    isPrivilegedAdmin === true ||
+    canManageAdminCredentials ||
+    currentAdminAccount?.role === "SUPER_ADMIN";
   // Config form state
   const [targetAmount, setTargetAmount] = useState<number | string>(config.targetAmount || 5000);
   const [minContribution, setMinContribution] = useState<number | string>(config.minContribution || 50);
@@ -106,9 +126,29 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
   const [isSavingAlt, setIsSavingAlt] = useState(false);
   const [confirmDeleteAltId, setConfirmDeleteAltId] = useState<string | null>(null);
 
+  // Worldwide Withdrawal Payout Options & Fields Manager State
+  const [withdrawalFieldsList, setWithdrawalFieldsList] = useState<WithdrawalField[]>(DEFAULT_WITHDRAWAL_FIELDS);
+  const [activeWfForm, setActiveWfForm] = useState<string | null>(null); // null | "new" | field.id
+  const [wfLabel, setWfLabel] = useState("");
+  const [wfPlaceholder, setWfPlaceholder] = useState("");
+  const [wfType, setWfType] = useState<"text" | "number">("text");
+  const [wfCategory, setWfCategory] = useState("Global");
+  const [wfRequired, setWfRequired] = useState(false);
+  const [isSavingWf, setIsSavingWf] = useState(false);
+  const [confirmDeleteWfId, setConfirmDeleteWfId] = useState<string | null>(null);
+
   useEffect(() => {
     setNoteDraft(paymentNote);
   }, [paymentNote]);
+
+  useEffect(() => {
+    const unsubWf = subscribeWithdrawalFields((fields) => {
+      setWithdrawalFieldsList(fields);
+    });
+    return () => {
+      if (typeof unsubWf === "function") unsubWf();
+    };
+  }, []);
 
   const resetGatewayForm = () => {
     setActiveGatewayForm(null);
@@ -422,6 +462,156 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
     }
   };
 
+  // Worldwide Withdrawal Payout Options Presets & CRUD
+  const WORLDWIDE_WITHDRAWAL_PRESETS: Array<{
+    label: string;
+    placeholder: string;
+    category: string;
+    type?: "text" | "number";
+  }> = [
+    // Crypto / Web3
+    { label: "USDT (TRC20) Wallet Address", placeholder: "e.g. TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE", category: "Crypto" },
+    { label: "USDT (BEP20 / ERC20) Wallet", placeholder: "e.g. 0x71C7656EC7ab88b098defB751B7401B5f6d8976F", category: "Crypto" },
+    { label: "Binance Pay ID / Email", placeholder: "e.g. Binance Pay ID or registered email", category: "Crypto" },
+    { label: "Bybit Pay UID / Email", placeholder: "e.g. Bybit UID or email", category: "Crypto" },
+    { label: "Bitcoin (BTC) Address", placeholder: "e.g. bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh", category: "Crypto" },
+    // Global E-Wallets
+    { label: "PayPal Email", placeholder: "e.g. user@paypal-email.com", category: "E-Wallet" },
+    { label: "Payoneer Email", placeholder: "e.g. user@payoneer-email.com", category: "E-Wallet" },
+    { label: "Wise (TransferWise) Email / Tag", placeholder: "e.g. @wisetag or email", category: "E-Wallet" },
+    { label: "Skrill Email", placeholder: "e.g. user@skrill-email.com", category: "E-Wallet" },
+    { label: "Neteller Email / Account ID", placeholder: "e.g. user@neteller-email.com", category: "E-Wallet" },
+    { label: "Perfect Money (U-Account)", placeholder: "e.g. U12345678", category: "E-Wallet" },
+    { label: "Payeer Account ID", placeholder: "e.g. P10000001", category: "E-Wallet" },
+    { label: "AdvCash / Volet Email", placeholder: "e.g. user@volet.com", category: "E-Wallet" },
+    { label: "Revolut Tag / IBAN", placeholder: "e.g. @revoluttag or IBAN", category: "E-Wallet" },
+    // International Banks & Regional
+    { label: "IBAN (Europe / UK / UAE)", placeholder: "e.g. GB29 NWBK 6016 1331 9268 19", category: "Intl Bank" },
+    { label: "SWIFT / BIC Code", placeholder: "e.g. CHASUS33 / BARCGB22", category: "Intl Bank" },
+    { label: "USA ACH Routing & Account", placeholder: "e.g. Routing: 021000021, Acc: 123456789", category: "Intl Bank" },
+    { label: "PIX Key (Brazil)", placeholder: "e.g. CPF, email, phone or random PIX key", category: "Regional" },
+    { label: "Alipay / WeChat Pay ID", placeholder: "e.g. Alipay or WeChat Pay account", category: "Regional" },
+    { label: "bKash / Nagad Number (BD)", placeholder: "e.g. +8801XXXXXXXXX", category: "Regional" },
+    { label: "JazzCash / Easypaisa (PK)", placeholder: "e.g. 03XXXXXXXXX", category: "Regional" },
+    { label: "GCash / Maya Number (PH)", placeholder: "e.g. +639XXXXXXXXX", category: "Regional" },
+    { label: "M-Pesa Mobile (Africa)", placeholder: "e.g. +2547XXXXXXXX", category: "Regional" },
+    { label: "Interac e-Transfer (Canada)", placeholder: "e.g. email@domain.ca", category: "Regional" },
+    // India
+    { label: "UPI ID / VPA Address", placeholder: "e.g. user@upi, 9876543210@paytm (Optional)", category: "India / UPI" },
+    { label: "Paytm / PhonePe / GPay Mobile", placeholder: "e.g. 9876543210", category: "India / UPI" },
+  ];
+
+  const resetWfForm = () => {
+    setActiveWfForm(null);
+    setWfLabel("");
+    setWfPlaceholder("");
+    setWfType("text");
+    setWfCategory("Global");
+    setWfRequired(false);
+  };
+
+  const openAddWfForm = () => {
+    setConfirmDeleteWfId(null);
+    setActiveWfForm("new");
+    setWfLabel("");
+    setWfPlaceholder("");
+    setWfType("text");
+    setWfCategory("Global");
+    setWfRequired(false);
+  };
+
+  const openEditWfForm = (field: WithdrawalField) => {
+    setConfirmDeleteWfId(null);
+    setActiveWfForm(field.id);
+    setWfLabel(field.label || "");
+    setWfPlaceholder(field.placeholder || "");
+    setWfType(field.type || "text");
+    setWfCategory(field.category || "Global");
+    setWfRequired(Boolean(field.required));
+  };
+
+  const handleSaveWfField = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!wfLabel.trim()) {
+      onTriggerNotification?.("Please enter a withdrawal option / field label.", "error");
+      return;
+    }
+
+    try {
+      setIsSavingWf(true);
+      const payload: WithdrawalField = {
+        id:
+          activeWfForm === "new"
+            ? `wf_${Date.now()}_${Math.floor(Math.random() * 1000)}`
+            : (activeWfForm as string),
+        label: wfLabel.trim(),
+        placeholder: wfPlaceholder.trim() || `Enter ${wfLabel.trim()}`,
+        type: wfType,
+        category: wfCategory.trim() || "Global",
+        required: wfRequired,
+      };
+
+      const nextList =
+        activeWfForm === "new"
+          ? [...withdrawalFieldsList, payload]
+          : withdrawalFieldsList.map((item) => (item.id === activeWfForm ? payload : item));
+
+      await saveWithdrawalFields(nextList);
+      resetWfForm();
+      onTriggerNotification?.(
+        activeWfForm === "new"
+          ? `Withdrawal option "${payload.label}" added! Users can now use it.`
+          : `Withdrawal option "${payload.label}" updated!`,
+        "success"
+      );
+    } catch (err: any) {
+      onTriggerNotification?.(err.message || "Failed to save withdrawal option", "error");
+    } finally {
+      setIsSavingWf(false);
+    }
+  };
+
+  const handleToggleWfRequired = async (field: WithdrawalField) => {
+    try {
+      const nextRequired = !field.required;
+      const nextList = withdrawalFieldsList.map((item) =>
+        item.id === field.id ? { ...item, required: nextRequired } : item
+      );
+      await saveWithdrawalFields(nextList);
+      onTriggerNotification?.(
+        `"${field.label}" is now ${nextRequired ? "Mandatory (*)" : "Optional"}.`,
+        "info"
+      );
+    } catch (err: any) {
+      onTriggerNotification?.(err.message || "Failed to update field requirement", "error");
+    }
+  };
+
+  const handleDeleteWfField = async (field: WithdrawalField) => {
+    try {
+      const nextList = withdrawalFieldsList.filter((item) => item.id !== field.id);
+      await saveWithdrawalFields(nextList);
+      if (activeWfForm === field.id) resetWfForm();
+      setConfirmDeleteWfId(null);
+      onTriggerNotification?.(`Withdrawal option "${field.label}" deleted.`, "info");
+    } catch (err: any) {
+      onTriggerNotification?.(err.message || "Failed to delete withdrawal option", "error");
+    }
+  };
+
+  const handleResetDefaultWf = async () => {
+    try {
+      setIsSavingWf(true);
+      await saveWithdrawalFields(DEFAULT_WITHDRAWAL_FIELDS);
+      resetWfForm();
+      onTriggerNotification?.("Withdrawal payout fields reset to defaults (UPI ID is Optional).", "info");
+    } catch (err: any) {
+      onTriggerNotification?.(err.message || "Failed to reset withdrawal fields", "error");
+    } finally {
+      setIsSavingWf(false);
+    }
+  };
+
   // Subscribe to live branding and footer on mount
   useEffect(() => {
     const unsubBranding = subscribeBrandingSettings((b) => {
@@ -544,6 +734,10 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
   // Handle Admin Password Change
   const handleChangePasswordOnly = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManageAdminCredentials) {
+      onTriggerNotification?.("Access Denied: Only the System Owner can change the Admin Password.", "error");
+      return;
+    }
     if (!currentPasswordForPwd.trim()) {
       onTriggerNotification?.("Please enter your current Password or 6-digit PIN.", "error");
       return;
@@ -582,6 +776,10 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
   // Handle Admin 6-Digit PIN Change
   const handleChangePinOnly = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManageAdminCredentials) {
+      onTriggerNotification?.("Access Denied: Only the System Owner can change the Admin 6-Digit PIN.", "error");
+      return;
+    }
     if (!currentPinForPin.trim()) {
       onTriggerNotification?.("Please enter your current 6-digit PIN or Password.", "error");
       return;
@@ -621,6 +819,10 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
   // Handle Change Both
   const handleChangeBoth = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManageAdminCredentials) {
+      onTriggerNotification?.("Access Denied: Only the System Owner can change Admin Security Credentials.", "error");
+      return;
+    }
     if (!currentAuthForBoth.trim()) {
       onTriggerNotification?.("Please enter your current Password or 6-digit PIN.", "error");
       return;
@@ -1502,7 +1704,271 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
         </div>
       </div>
 
-      {/* 1. ADMIN SECURITY CREDENTIALS (PASSWORD & 6-DIGIT PIN) */}
+      {/* 0B. WORLDWIDE WITHDRAWAL PAYOUT OPTIONS & FIELDS MANAGER */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+          <div className="flex items-center gap-3">
+            <div className="p-3 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 rounded-2xl">
+              <Globe className="h-6 w-6" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-2">
+                Worldwide Withdrawal Payout Options
+                <span className="px-2 py-0.5 bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 rounded-full text-[10px] font-black uppercase">
+                  {withdrawalFieldsList.length} Fields Live
+                </span>
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Duniya bhar ke koi bhi withdrawal options add karein (UPI, Bank, PayPal, Payoneer, Wise, Skrill, USDT/Crypto, Binance Pay, IBAN/SWIFT, PIX, bKash, GCash, etc.) aur har field ko Mandatory ya Optional set karein.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleResetDefaultWf}
+              disabled={isSavingWf}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold cursor-pointer transition-colors"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Reset Defaults</span>
+            </button>
+            {activeWfForm === null && (
+              <button
+                type="button"
+                onClick={openAddWfForm}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-xs cursor-pointer transition-colors"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add Withdrawal Option</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Add / Edit Withdrawal Option Form */}
+        {activeWfForm !== null && (
+          <form
+            onSubmit={handleSaveWfField}
+            className="p-4 bg-slate-50/80 dark:bg-slate-950/60 border border-indigo-200 dark:border-indigo-900/60 rounded-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200/70 dark:border-slate-800">
+              <span className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <Globe className="h-3.5 w-3.5 text-indigo-500" />
+                {activeWfForm === "new" ? "Add New Worldwide Withdrawal Option" : "Edit Withdrawal Option"}
+              </span>
+              <button
+                type="button"
+                onClick={resetWfForm}
+                className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* 1-Click Worldwide Presets */}
+            {activeWfForm === "new" && (
+              <div className="space-y-2">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Worldwide Presets (1-Click Fill — Crypto, E-Wallets, Intl Banks, Regional):
+                </span>
+                <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto p-1">
+                  {WORLDWIDE_WITHDRAWAL_PRESETS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => {
+                        setWfLabel(preset.label);
+                        setWfPlaceholder(preset.placeholder);
+                        setWfCategory(preset.category);
+                        setWfType(preset.type || "text");
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                        wfLabel === preset.label
+                          ? "bg-indigo-600 text-white border-indigo-600"
+                          : "bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400"
+                      }`}
+                    >
+                      <span>{preset.label}</span>
+                      <span className="ml-1 text-[9px] opacity-70">({preset.category})</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 mb-1">
+                  Withdrawal Option / Field Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={wfLabel}
+                  onChange={(e) => setWfLabel(e.target.value)}
+                  placeholder="e.g. PayPal Email, USDT (TRC20), IBAN, Binance Pay ID..."
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 mb-1">
+                  Region / Category
+                </label>
+                <input
+                  type="text"
+                  value={wfCategory}
+                  onChange={(e) => setWfCategory(e.target.value)}
+                  placeholder="e.g. Crypto, E-Wallet, Intl Bank, Global"
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 mb-1">
+                  Input Type
+                </label>
+                <select
+                  value={wfType}
+                  onChange={(e) => setWfType(e.target.value as "text" | "number")}
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="text">Text (Email / Wallet / IBAN / UPI)</option>
+                  <option value="number">Numeric Only</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 mb-1">
+                Helper Placeholder Text
+              </label>
+              <input
+                type="text"
+                value={wfPlaceholder}
+                onChange={(e) => setWfPlaceholder(e.target.value)}
+                placeholder="e.g. Enter your PayPal email or USDT TRC20 wallet address"
+                className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={wfRequired}
+                  onChange={(e) => setWfRequired(e.target.checked)}
+                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span>Mandatory Field (*) — Uncheck to keep Optional</span>
+              </label>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={resetWfForm}
+                  className="px-3.5 py-2 bg-slate-200/80 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingWf}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-xs cursor-pointer"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  <span>{isSavingWf ? "Saving..." : activeWfForm === "new" ? "Add Option" : "Save Changes"}</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {/* Active Withdrawal Fields List */}
+        <div className="space-y-2">
+          {withdrawalFieldsList.map((field) => (
+            <div
+              key={field.id}
+              className="p-3.5 bg-slate-50/70 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                    {field.label}
+                  </span>
+                  {field.required ? (
+                    <span className="px-2 py-0.5 rounded-full text-[9.5px] font-extrabold uppercase bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300">
+                      Mandatory *
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-full text-[9.5px] font-bold uppercase bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+                      Optional
+                    </span>
+                  )}
+                  {field.category && (
+                    <span className="px-1.5 py-0.5 rounded-md text-[9.5px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400">
+                      {field.category}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                  Placeholder: {field.placeholder || `Enter ${field.label}`}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleToggleWfRequired(field)}
+                  className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-indigo-400 cursor-pointer transition-colors"
+                >
+                  {field.required ? "Make Optional" : "Make Mandatory"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openEditWfForm(field)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/70 dark:hover:bg-indigo-900 text-indigo-600 dark:text-indigo-300 rounded-lg text-[11px] font-bold cursor-pointer"
+                >
+                  <Pencil className="h-3 w-3" />
+                  <span>Edit</span>
+                </button>
+                {confirmDeleteWfId === field.id ? (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteWfField(field)}
+                      className="px-2 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[11px] font-bold cursor-pointer"
+                    >
+                      Confirm
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteWfId(null)}
+                      className="px-2 py-1.5 bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-[11px] font-bold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteWfId(field.id)}
+                    className="p-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600 hover:border-rose-300 dark:text-slate-400 dark:hover:text-rose-400 rounded-lg cursor-pointer"
+                    title="Delete Withdrawal Option"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* 1. ADMIN SECURITY CREDENTIALS (PASSWORD & 6-DIGIT PIN) - OWNER ONLY */}
+      {canManageAdminCredentials && (
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 shadow-sm">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6 pb-4 border-b border-slate-100 dark:border-slate-800">
           <div className="flex items-center gap-3">
@@ -1804,8 +2270,11 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
           </form>
         )}
       </div>
+      )}
 
-      {/* 2. PLATFORM BRANDING & APP TITLE SETTINGS */}
+      {/* 2. PLATFORM BRANDING & APP TITLE SETTINGS (PRIVILEGED ADMIN ONLY) */}
+      {canManageSystemSettings && (
+      <>
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 shadow-sm">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6 pb-4 border-b border-slate-100 dark:border-slate-800">
           <div className="flex items-center gap-3">
@@ -2187,6 +2656,8 @@ export const ConfigTab: React.FC<ConfigTabProps> = ({
           </button>
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 };

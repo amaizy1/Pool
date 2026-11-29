@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { WalletTransaction } from "../../../types";
+import { WalletTransaction, AdminUserAccount, StaffPermission } from "../../../types";
 import { 
   ClipboardList, Check, X, Search, ArrowUpRight, ArrowDownLeft, ImageIcon, Copy
 } from "lucide-react";
@@ -9,18 +9,44 @@ interface ApprovalsTabProps {
   walletTransactions: WalletTransaction[];
   onTriggerNotification?: (message: string, type: "success" | "info" | "error") => void;
   adminEmail: string;
+  currentAdminAccount?: AdminUserAccount | null;
+  isPrivilegedAdmin?: boolean;
 }
 
 export const ApprovalsTab: React.FC<ApprovalsTabProps> = ({
   walletTransactions,
   onTriggerNotification,
-  adminEmail
+  adminEmail,
+  currentAdminAccount = null,
+  isPrivilegedAdmin = false
 }) => {
   const [filterType, setFilterType] = useState<string>("all");
   const [filterStatus, setFilterStatus] = useState<string>("PENDING");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedProof, setSelectedProof] = useState<string | null>(null);
   const [copiedTxId, setCopiedTxId] = useState<string | null>(null);
+
+  const hasFullAccess =
+    isPrivilegedAdmin ||
+    currentAdminAccount?.role === "OWNER" ||
+    currentAdminAccount?.role === "SUPER_ADMIN" ||
+    Boolean(currentAdminAccount?.isOwnerImmutable);
+
+  const assignedPerms = new Set<StaffPermission>(currentAdminAccount?.permissions || []);
+
+  const canApproveTx = (tx: WalletTransaction): boolean => {
+    if (hasFullAccess) return true;
+    if (tx.type === "DEPOSIT") return assignedPerms.has("approve_deposits");
+    if (tx.type === "WITHDRAWAL") return assignedPerms.has("approve_withdrawals");
+    return false;
+  };
+
+  const canRejectTx = (tx: WalletTransaction): boolean => {
+    if (hasFullAccess) return true;
+    if (tx.type === "DEPOSIT") return assignedPerms.has("reject_deposits");
+    if (tx.type === "WITHDRAWAL") return assignedPerms.has("reject_withdrawals");
+    return false;
+  };
 
   const handleCopyDetails = (txId: string, text: string) => {
     try {
@@ -46,6 +72,10 @@ export const ApprovalsTab: React.FC<ApprovalsTabProps> = ({
   });
 
   const handleApprove = async (tx: WalletTransaction) => {
+    if (!canApproveTx(tx)) {
+      onTriggerNotification?.(`Access Denied: You do not have permission to approve ${tx.type.toLowerCase()} requests.`, "error");
+      return;
+    }
     try {
       await approveWalletRequest(tx.id);
       onTriggerNotification?.(`Approved ${tx.type} of ₹${tx.amount} for ${tx.userName || tx.userId}`, "success");
@@ -55,6 +85,10 @@ export const ApprovalsTab: React.FC<ApprovalsTabProps> = ({
   };
 
   const handleReject = async (tx: WalletTransaction) => {
+    if (!canRejectTx(tx)) {
+      onTriggerNotification?.(`Access Denied: You do not have permission to reject ${tx.type.toLowerCase()} requests.`, "error");
+      return;
+    }
     try {
       await rejectWalletRequest(tx.id);
       onTriggerNotification?.(`Rejected ${tx.type} of ₹${tx.amount}`, "info");
@@ -252,22 +286,30 @@ export const ApprovalsTab: React.FC<ApprovalsTabProps> = ({
                       </td>
                       <td className="p-3 text-right">
                         {tx.status === "PENDING" ? (
-                          <div className="flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => handleApprove(tx)}
-                              className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                            >
-                              <Check className="h-3.5 w-3.5" /> Approve
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleReject(tx)}
-                              className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                            >
-                              <X className="h-3.5 w-3.5" /> Reject
-                            </button>
-                          </div>
+                          canApproveTx(tx) || canRejectTx(tx) ? (
+                            <div className="flex items-center justify-end gap-1.5">
+                              {canApproveTx(tx) && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleApprove(tx)}
+                                  className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Check className="h-3.5 w-3.5" /> Approve
+                                </button>
+                              )}
+                              {canRejectTx(tx) && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleReject(tx)}
+                                  className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                >
+                                  <X className="h-3.5 w-3.5" /> Reject
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-slate-400 text-[10px] font-semibold">View Only</span>
+                          )
                         ) : (
                           <span className="text-slate-400 text-[10px]">Processed</span>
                         )}

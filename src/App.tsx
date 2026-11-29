@@ -204,28 +204,34 @@ export default function App() {
   }, []);
 
   const loggedAdminEmail = loginSession?.role === "admin"
-    ? (loginSession.userId || "amaizy1@gmail.com")
+    ? (loginSession.userId || "admin")
     : "";
 
   const currentAdminAccount = useMemo(() => {
     if (!loggedAdminEmail) return null;
+    const clean = loggedAdminEmail.trim().toLowerCase();
+    if (clean === "admin") {
+      return adminAccounts.find(a => a.role === "OWNER" || a.isOwnerImmutable) || null;
+    }
     return adminAccounts.find(
-      a => a.id === loggedAdminEmail || a.email.toLowerCase() === loggedAdminEmail.toLowerCase()
+      a => a.id === loggedAdminEmail || a.email.trim().toLowerCase() === clean
     ) || null;
   }, [adminAccounts, loggedAdminEmail]);
 
   const hasHrAccess = useMemo(() => {
     if (loginSession?.role !== "admin") return false;
-    if (!currentAdminAccount) {
-      // Default owner / master admin
+    if (loggedAdminEmail.trim().toLowerCase() === "admin") {
       return true;
+    }
+    if (!currentAdminAccount) {
+      return false;
     }
     return (
       currentAdminAccount.role === "OWNER" ||
       currentAdminAccount.role === "SUPER_ADMIN" ||
       currentAdminAccount.department === "HR & Payroll"
     );
-  }, [loginSession, currentAdminAccount]);
+  }, [loginSession, currentAdminAccount, loggedAdminEmail]);
 
   useEffect(() => {
     if (activeTab === "hr_payroll" && !hasHrAccess) {
@@ -1468,39 +1474,52 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === "admin" && (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-2 animate-fade-in">
-            <div className="lg:col-span-2">
-              <AdminPanel
-                currentUserId={loginSession?.userId}
-                currentPool={currentPool}
-                config={adminConfig}
-                onConfigChange={handleAdminConfigChange}
-                walletTransactions={walletTransactions}
-                allPools={pools}
-                allUsers={users}
-                supportMessages={supportMessages}
-                onTriggerNotification={triggerNotification}
-                paymentDetails={paymentDetails}
-                paymentGateways={paymentGateways}
-                paymentNote={paymentNote}
-                alternativePaymentOptions={alternativePaymentOptions}
-                depositProcessingTime={depositProcessingTime}
-                withdrawalProcessingTime={withdrawalProcessingTime}
-                walletLimits={walletLimits}
-                soloConfig={soloConfig}
-              />
+        {activeTab === "admin" && (() => {
+          const isPrivilegedAdminSession =
+            loggedAdminEmail.trim().toLowerCase() === "admin" ||
+            currentAdminAccount?.role === "OWNER" ||
+            currentAdminAccount?.role === "SUPER_ADMIN" ||
+            Boolean(currentAdminAccount?.isOwnerImmutable);
+          const showPoolHistorySidebar =
+            isPrivilegedAdminSession ||
+            Boolean(currentAdminAccount?.permissions?.includes("view_trade_history"));
+
+          return (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-2 animate-fade-in">
+              <div className={showPoolHistorySidebar ? "lg:col-span-2" : "lg:col-span-3"}>
+                <AdminPanel
+                  currentUserId={loginSession?.userId}
+                  currentPool={currentPool}
+                  config={adminConfig}
+                  onConfigChange={handleAdminConfigChange}
+                  walletTransactions={walletTransactions}
+                  allPools={pools}
+                  allUsers={users}
+                  supportMessages={supportMessages}
+                  onTriggerNotification={triggerNotification}
+                  paymentDetails={paymentDetails}
+                  paymentGateways={paymentGateways}
+                  paymentNote={paymentNote}
+                  alternativePaymentOptions={alternativePaymentOptions}
+                  depositProcessingTime={depositProcessingTime}
+                  withdrawalProcessingTime={withdrawalProcessingTime}
+                  walletLimits={walletLimits}
+                  soloConfig={soloConfig}
+                />
+              </div>
+              {showPoolHistorySidebar && (
+                <div>
+                  <PoolHistory pools={pools} />
+                </div>
+              )}
             </div>
-            <div>
-              <PoolHistory pools={pools} />
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
         {activeTab === "hr_payroll" && hasHrAccess && (
           <div className="animate-fade-in space-y-6 max-w-7xl mx-auto w-full">
             <HrPayrollManager
-              currentAdminEmail={currentAdminAccount?.email || "amaizy1@gmail.com"}
+              currentAdminEmail={currentAdminAccount?.email || (loggedAdminEmail.trim().toLowerCase() === "admin" ? "amaizy1@gmail.com" : "")}
               onTriggerNotification={triggerNotification}
             />
           </div>

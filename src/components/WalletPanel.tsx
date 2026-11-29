@@ -305,6 +305,15 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
           }
         }
 
+        const hasAnyPayoutDetail = withdrawalFields.some((f) => {
+          const val = withdrawalInputs[f.id]?.trim();
+          return Boolean(val);
+        }) || Boolean(txDetails.trim());
+
+        if (!hasAnyPayoutDetail) {
+          throw new Error("Please enter at least one withdrawal payout detail (e.g. Bank Account, UPI ID, Crypto Wallet, PayPal, etc.).");
+        }
+
         submissionWithdrawalData = { ...withdrawalInputs };
 
         const summaryLines = withdrawalFields
@@ -1717,12 +1726,26 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
 
               {withdrawalFields.map((field) => (
                 <div key={field.id} className="flex flex-col gap-1">
-                  <label className="block text-[10px] uppercase font-bold text-slate-600 dark:text-slate-300 tracking-wider">
-                    {field.label} {field.required && <span className="text-rose-500">*</span>}
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-[10px] uppercase font-bold text-slate-600 dark:text-slate-300 tracking-wider">
+                      {field.label}{" "}
+                      {field.required ? (
+                        <span className="text-rose-500">*</span>
+                      ) : (
+                        <span className="text-[9px] font-semibold normal-case text-slate-400 dark:text-slate-500">
+                          (Optional)
+                        </span>
+                      )}
+                    </label>
+                    {field.category && (
+                      <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                        {field.category}
+                      </span>
+                    )}
+                  </div>
                   <input
                     type={field.type || "text"}
-                    required={field.required}
+                    required={Boolean(field.required)}
                     value={withdrawalInputs[field.id] || ""}
                     onChange={(e) => setWithdrawalInputs(prev => ({ ...prev, [field.id]: e.target.value }))}
                     className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500 font-sans"

@@ -76,7 +76,7 @@ interface HrPayrollManagerProps {
 }
 
 export const HrPayrollManager: React.FC<HrPayrollManagerProps> = ({
-  currentAdminEmail = "amaizy1@gmail.com",
+  currentAdminEmail = "",
   onTriggerNotification = (_msg: string, _type?: "success" | "error" | "info") => {}
 }) => {
   // Navigation Tab State
