@@ -1156,6 +1156,7 @@ export const SoloTradingEngine: React.FC<SoloTradingEngineProps> = ({
             }}
             onPlaceQuickTrade={(type) => executeTradeAction(type)}
             isDarkMode={isDarkMode}
+            showWsFeedBadge={soloConfig.showWsFeedBadge !== false}
             className="mb-0"
           />
 

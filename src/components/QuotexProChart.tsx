@@ -160,6 +160,7 @@ interface QuotexProChartProps {
   onPlaceQuickTrade?: (type: "CALL" | "PUT") => void;
   className?: string;
   isDarkMode?: boolean;
+  showWsFeedBadge?: boolean;
 }
 
 function isCorruptedCombCandleSet(list: Candle[]): boolean {
@@ -178,7 +179,8 @@ export const QuotexProChart: React.FC<QuotexProChartProps> = ({
   onSelectAsset,
   onPlaceQuickTrade,
   className = "",
-  isDarkMode
+  isDarkMode,
+  showWsFeedBadge = true
 }) => {
   // Chart Display Configuration
   const [timeframeSec, setTimeframeSec] = useState<number>(60); // 5, 15, 30, 60, 300, 900
@@ -2453,23 +2455,25 @@ export const QuotexProChart: React.FC<QuotexProChartProps> = ({
             </span>
           </div>
 
-          {/* Compact Online Latency & Real WebSocket Feed Pill */}
-          <div
-            className="flex items-center gap-1.5 px-2 py-0.5 bg-emerald-500/10 border border-emerald-500/30 rounded-lg text-emerald-600 dark:text-emerald-400 font-mono text-[10px] shrink-0"
-            title={`100% Real Live Stream Feed: ${
-              currentSymbol.includes("BTC") || currentSymbol.includes("ETH") || currentSymbol.includes("SOL") || currentSymbol.includes("BNB") || currentSymbol.includes("DOGE") || currentSymbol.includes("XRP")
-                ? "Binance Official WebSocket Gateway"
-                : "Deriv Official Interbank WebSocket Gateway"
-            } (${latencyMs}ms)`}
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping shrink-0" />
-            <span className="font-bold">
-              {currentSymbol.includes("BTC") || currentSymbol.includes("ETH") || currentSymbol.includes("SOL") || currentSymbol.includes("BNB") || currentSymbol.includes("DOGE") || currentSymbol.includes("XRP")
-                ? "Binance WS"
-                : "Deriv WS"}{" "}
-              • {latencyMs}ms
-            </span>
-          </div>
+          {/* Compact Online Latency & Real WebSocket Feed Pill (Admin Configurable) */}
+          {showWsFeedBadge !== false && (
+            <div
+              className="flex items-center gap-1.5 px-2 py-0.5 bg-emerald-500/10 border border-emerald-500/30 rounded-lg text-emerald-600 dark:text-emerald-400 font-mono text-[10px] shrink-0"
+              title={`100% Real Live Stream Feed: ${
+                currentSymbol.includes("BTC") || currentSymbol.includes("ETH") || currentSymbol.includes("SOL") || currentSymbol.includes("BNB") || currentSymbol.includes("DOGE") || currentSymbol.includes("XRP")
+                  ? "Binance Official WebSocket Gateway"
+                  : "Deriv Official Interbank WebSocket Gateway"
+              } (${latencyMs}ms)`}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping shrink-0" />
+              <span className="font-bold">
+                {currentSymbol.includes("BTC") || currentSymbol.includes("ETH") || currentSymbol.includes("SOL") || currentSymbol.includes("BNB") || currentSymbol.includes("DOGE") || currentSymbol.includes("XRP")
+                  ? "Binance WS"
+                  : "Deriv WS"}{" "}
+                • {latencyMs}ms
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Right: Timeframe Interval, Indicator Toggles & Chart Actions (Single Line Horizontal Strip) */}

@@ -3334,6 +3334,7 @@ export const DEFAULT_SOLO_TRADING_CONFIG: SoloTradingConfig = {
   isEnabled: true,
   showPatternRadar: true,
   showActiveTradesStrip: true,
+  showWsFeedBadge: true,
   defaultPayoutPercentage: 85,
   protectedPayoutPercentage: 80,
   standardPayoutPercentage: 85,

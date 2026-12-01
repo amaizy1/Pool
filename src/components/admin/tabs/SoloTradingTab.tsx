@@ -6,7 +6,7 @@ import {
   Zap, Save, RefreshCw, RotateCw, Power, RotateCcw, Plus, Trash2, Edit2, 
   Search, Check, X, Shield, Clock, Sliders, DollarSign, Filter, TrendingUp, 
   TrendingDown, AlertCircle, FileText, ChevronLeft, ChevronRight, User, History, ArrowUpRight, ArrowDownRight, Layers,
-  Lock, Sparkles, Eye, EyeOff
+  Lock, Sparkles, Eye, EyeOff, Wifi
 } from "lucide-react";
 import { 
   DEFAULT_SOLO_CATEGORIES, 
@@ -216,6 +216,24 @@ export const SoloTradingTab: React.FC<SoloTradingTabProps> = ({
       );
     } catch (err: any) {
       onTriggerNotification?.(err.message || "Failed to toggle Active Trade Position Strip visibility", "error");
+    }
+  };
+
+  // Live WebSocket Feed & Latency Badge ("Binance WS • 15ms" / "Deriv WS • 15ms") Toggle Handler
+  const handleToggleWsFeedBadge = async () => {
+    const isCurrentlyVisible = config.showWsFeedBadge !== false;
+    const nextState = !isCurrentlyVisible;
+    try {
+      await saveSoloTradingConfig({ showWsFeedBadge: nextState });
+      setConfig((prev) => ({ ...prev, showWsFeedBadge: nextState }));
+      onTriggerNotification?.(
+        nextState
+          ? 'Live Feed Latency Badge ("Binance WS • 15ms") is now VISIBLE to traders.'
+          : 'Live Feed Latency Badge ("Binance WS • 15ms") is now HIDDEN from traders.',
+        nextState ? "success" : "info"
+      );
+    } catch (err: any) {
+      onTriggerNotification?.(err.message || "Failed to toggle Live Feed Badge visibility", "error");
     }
   };
 
@@ -1032,6 +1050,62 @@ export const SoloTradingTab: React.FC<SoloTradingTabProps> = ({
             <>
               <Eye className="h-4 w-4" />
               SHOW ACTIVE TRADES STRIP
+            </>
+          )}
+        </button>
+      </div>
+
+      {/* 2C. Feature Visibility: Live WebSocket Feed & Latency Badge ("Binance WS • 15ms" / "Deriv WS • 15ms") */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-4 sm:p-6 shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-4 max-w-full overflow-hidden">
+        <div className="flex items-start gap-3 sm:gap-3.5 min-w-0 flex-1 w-full">
+          <div className={`p-2.5 sm:p-3 rounded-2xl shrink-0 ${
+            config.showWsFeedBadge !== false
+              ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400"
+              : "bg-slate-100 dark:bg-slate-800 text-slate-400"
+          }`}>
+            <Wifi className="h-6 w-6 sm:h-7 sm:w-7" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 break-words">
+                Live Feed &amp; Latency Badge (Binance WS / Deriv WS)
+              </h3>
+              <span className={`px-2.5 py-0.5 rounded-full text-[10px] sm:text-[11px] font-extrabold tracking-wide uppercase ${
+                config.showWsFeedBadge !== false
+                  ? "bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"
+                  : "bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700"
+              }`}>
+                {config.showWsFeedBadge !== false ? "VISIBLE TO USERS" : "HIDDEN FROM USERS"}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 mt-1">
+              Admin controls whether the chart toolbar&apos;s live feed status badge (<strong>Binance WS • 15ms</strong> / <strong>Deriv WS • 15ms</strong>) is visible or hidden for traders.
+            </p>
+            <div className="mt-2.5 inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-500/10 border border-emerald-500/30 rounded-lg text-emerald-600 dark:text-emerald-400 font-mono text-[11px]">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+              <span className="font-bold">Binance WS • 15ms</span>
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleToggleWsFeedBadge}
+          className={`w-full md:w-auto px-4 sm:px-5 py-2.5 rounded-2xl text-xs font-extrabold tracking-wide uppercase transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer shrink-0 ${
+            config.showWsFeedBadge !== false
+              ? "bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 text-white"
+              : "bg-emerald-600 hover:bg-emerald-700 text-white"
+          }`}
+        >
+          {config.showWsFeedBadge !== false ? (
+            <>
+              <EyeOff className="h-4 w-4" />
+              HIDE FEED BADGE
+            </>
+          ) : (
+            <>
+              <Eye className="h-4 w-4" />
+              SHOW FEED BADGE
             </>
           )}
         </button>
