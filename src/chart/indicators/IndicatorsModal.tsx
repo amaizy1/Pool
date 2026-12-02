@@ -80,6 +80,35 @@ const CATEGORIES = [
           { label: "Fast (Period 3)", params: { period: 3 } },
           { label: "Smooth (Period 7)", params: { period: 7 } }
         ]
+      },
+      {
+        type: "ParabolicSAR" as IndicatorType,
+        name: "Parabolic SAR",
+        desc: "Stop-and-Reverse dotted trend overlay showing bullish/bearish reversal points",
+        presets: [
+          { label: "Standard (0.02 / 0.2)", params: { step: 0.02, maxStep: 0.2 } },
+          { label: "Fast (0.04 / 0.2)", params: { step: 0.04, maxStep: 0.2 } },
+          { label: "Smooth (0.01 / 0.1)", params: { step: 0.01, maxStep: 0.1 } }
+        ]
+      },
+      {
+        type: "Alligator" as IndicatorType,
+        name: "Alligator (Bill Williams)",
+        desc: "Three smoothed moving averages (Jaw 13, Teeth 8, Lips 5) with forward shifts to detect trend awakening",
+        presets: [
+          { label: "Classic (13 / 8 / 5)", params: { jawPeriod: 13, jawShift: 8, teethPeriod: 8, teethShift: 5, lipsPeriod: 5, lipsShift: 3 } },
+          { label: "Fast (8 / 5 / 3)", params: { jawPeriod: 8, jawShift: 5, teethPeriod: 5, teethShift: 3, lipsPeriod: 3, lipsShift: 2 } }
+        ]
+      },
+      {
+        type: "ZigZag" as IndicatorType,
+        name: "ZigZag",
+        desc: "Connects major swing highs and swing lows to filter market noise and highlight trend structure",
+        presets: [
+          { label: "Standard (5 / 0.1%)", params: { depth: 5, deviation: 0.1 } },
+          { label: "Fast (3 / 0.05%)", params: { depth: 3, deviation: 0.05 } },
+          { label: "Swing (10 / 0.5%)", params: { depth: 10, deviation: 0.5 } }
+        ]
       }
     ]
   },
@@ -183,9 +212,15 @@ const ParamInputField: React.FC<ParamInputFieldProps> = ({ val, paramKey, onChan
     const trimmed = localStr.trim();
     if (trimmed === "" || trimmed === "-" || isNaN(parseFloat(trimmed))) {
       let fallback = typeof val === "number" && val !== 0 ? val : 14;
-      if (paramKey.toLowerCase().includes("overbought")) fallback = 100;
-      if (paramKey.toLowerCase().includes("oversold")) fallback = -100;
-      if (paramKey.toLowerCase().includes("stddev")) fallback = 2;
+      const lowerKey = paramKey.toLowerCase();
+      if (lowerKey.includes("overbought")) fallback = 100;
+      if (lowerKey.includes("oversold")) fallback = -100;
+      if (lowerKey.includes("stddev")) fallback = 2;
+      if (lowerKey === "step") fallback = 0.02;
+      if (lowerKey === "maxstep") fallback = 0.2;
+      if (lowerKey === "deviation") fallback = 0.1;
+      if (lowerKey === "depth") fallback = 5;
+      if (lowerKey.includes("shift")) fallback = 3;
       setLocalStr(String(fallback));
       onChange(fallback);
     } else {
@@ -370,7 +405,23 @@ export const IndicatorsModal: React.FC<IndicatorsModalProps> = ({
                     <div key={plotKey} className="p-3 bg-slate-100 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/60 rounded-xl space-y-2">
                       <div className="flex items-center justify-between text-xs text-slate-800 dark:text-slate-300 font-medium capitalize">
                         <span>
-                          {plotKey === "up" ? "Up Fractal (Peak)" : plotKey === "down" ? "Down Fractal (Trough)" : `${plotKey} Line`}
+                          {plotKey === "up"
+                            ? "Up Fractal (Peak)"
+                            : plotKey === "down"
+                              ? "Down Fractal (Trough)"
+                              : plotKey === "bullish"
+                                ? "Bullish SAR Dots"
+                                : plotKey === "bearish"
+                                  ? "Bearish SAR Dots"
+                                  : plotKey === "jaw"
+                                    ? "Jaw Line (Blue)"
+                                    : plotKey === "teeth"
+                                      ? "Teeth Line (Red)"
+                                      : plotKey === "lips"
+                                        ? "Lips Line (Green)"
+                                        : plotKey === "zigzag"
+                                          ? "ZigZag Swing Line"
+                                          : `${plotKey} Line`}
                         </span>
                         <input
                           type="color"
@@ -487,7 +538,7 @@ export const IndicatorsModal: React.FC<IndicatorsModalProps> = ({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search indicator by name (EMA, RSI, MACD, Bollinger, Fractals...)"
+                placeholder="Search indicator (EMA, Parabolic SAR, Alligator, ZigZag, RSI, MACD...)"
                 className="w-full px-4 py-2 bg-slate-100 dark:bg-slate-950/60 border border-slate-300 dark:border-slate-800 rounded-xl text-xs text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-sky-500"
               />
 

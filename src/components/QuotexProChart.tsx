@@ -1634,6 +1634,144 @@ export const QuotexProChart: React.FC<QuotexProChartProps> = ({
               ctx.fill();
             }
           });
+        } else if (config.type === "ParabolicSAR") {
+          const sar = result.values.sar;
+          const dir = result.values.direction;
+          if (sar && dir) {
+            const bullColor = config.styles.bullish?.color || "#10b981";
+            const bearColor = config.styles.bearish?.color || "#ef4444";
+            const baseWidth = config.styles.bullish?.lineWidth || config.styles.bearish?.lineWidth || 2;
+            const dotRadius = Math.max(2, Math.min(4.8, baseWidth * 1.15));
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(0, 0, chartWidth, chartHeight);
+            ctx.clip();
+
+            visibleCandles.forEach((_, i) => {
+              const gIdx = startIndex + i;
+              const val = sar[gIdx];
+              const d = dir[gIdx];
+              if (val === null || val === undefined) return;
+
+              const x = i * candleWidth + candleWidth / 2;
+              const y = getY(val);
+              const color = d === -1 ? bearColor : bullColor;
+
+              ctx.fillStyle = color;
+              ctx.beginPath();
+              ctx.arc(x, y, dotRadius, 0, Math.PI * 2);
+              ctx.fill();
+
+              ctx.strokeStyle = isDark ? "rgba(11, 14, 20, 0.75)" : "rgba(255, 255, 255, 0.85)";
+              ctx.lineWidth = 0.8;
+              ctx.stroke();
+            });
+
+            ctx.restore();
+          }
+        } else if (config.type === "Alligator") {
+          const lines = [
+            { arr: result.values.jaw, style: config.styles.jaw || { color: "#3b82f6", lineWidth: 2 } },
+            { arr: result.values.teeth, style: config.styles.teeth || { color: "#ef4444", lineWidth: 2 } },
+            { arr: result.values.lips, style: config.styles.lips || { color: "#10b981", lineWidth: 2 } }
+          ];
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, 0, chartWidth, chartHeight);
+          ctx.clip();
+
+          const isViewingLatest = panOffset === 0;
+          lines.forEach(({ arr, style }) => {
+            if (!arr) return;
+            ctx.strokeStyle = style.color || "#3b82f6";
+            ctx.lineWidth = style.lineWidth || 2;
+            ctx.lineJoin = "round";
+            ctx.lineCap = "round";
+            ctx.setLineDash([]);
+
+            const maxLocalIndex = isViewingLatest
+              ? Math.min(arr.length - startIndex, visibleCandles.length + Math.ceil(rightEmptySlots) + 1)
+              : visibleCandles.length;
+
+            ctx.beginPath();
+            let started = false;
+            for (let i = 0; i < maxLocalIndex; i++) {
+              const gIdx = startIndex + i;
+              const val = arr[gIdx];
+              if (val !== null && val !== undefined) {
+                const x = i * candleWidth + candleWidth / 2;
+                const y = getY(val);
+                if (!started) {
+                  ctx.moveTo(x, y);
+                  started = true;
+                } else {
+                  ctx.lineTo(x, y);
+                }
+              }
+            }
+            ctx.stroke();
+          });
+
+          ctx.restore();
+        } else if (config.type === "ZigZag") {
+          const zz = result.values.zigzag;
+          const pTypes = result.values.pivotTypes;
+          if (zz) {
+            const style = config.styles.zigzag || { color: "#f59e0b", lineWidth: 2 };
+            const lineColor = style.color || "#f59e0b";
+
+            // Collect all pivots (including off-screen neighbors so diagonal segments entering/leaving viewport remain continuous)
+            const pivots: { gIdx: number; price: number; type: number }[] = [];
+            for (let g = 0; g < zz.length; g++) {
+              const val = zz[g];
+              if (val !== null && val !== undefined) {
+                pivots.push({ gIdx: g, price: val, type: pTypes?.[g] || 0 });
+              }
+            }
+
+            if (pivots.length >= 2) {
+              ctx.save();
+              ctx.beginPath();
+              ctx.rect(0, 0, chartWidth, chartHeight);
+              ctx.clip();
+
+              ctx.strokeStyle = lineColor;
+              ctx.lineWidth = style.lineWidth || 2;
+              ctx.lineJoin = "round";
+              ctx.lineCap = "round";
+              ctx.setLineDash([]);
+
+              ctx.beginPath();
+              pivots.forEach((p, idx) => {
+                const x = (p.gIdx - startIndex) * candleWidth + candleWidth / 2;
+                const y = getY(p.price);
+                if (idx === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+              });
+              ctx.stroke();
+
+              // Crisp swing pivot markers on visible highs/lows
+              const dotR = Math.max(2.5, Math.min(4.2, (style.lineWidth || 2) + 1));
+              pivots.forEach((p) => {
+                if (p.gIdx < startIndex || p.gIdx >= startIndex + visibleCandles.length) return;
+                const x = (p.gIdx - startIndex) * candleWidth + candleWidth / 2;
+                const y = getY(p.price);
+
+                ctx.fillStyle = lineColor;
+                ctx.beginPath();
+                ctx.arc(x, y, dotR, 0, Math.PI * 2);
+                ctx.fill();
+
+                ctx.strokeStyle = isDark ? "#0B0E14" : "#ffffff";
+                ctx.lineWidth = 1.2;
+                ctx.stroke();
+              });
+
+              ctx.restore();
+            }
+          }
         } else {
           // Standard Single Line Overlays (EMA, SMA, VWAP)
           const key = Object.keys(result.values)[0];

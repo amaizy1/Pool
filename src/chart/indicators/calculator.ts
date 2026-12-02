@@ -293,6 +293,288 @@ export function calculateIndicator(config: IndicatorConfig, candles: Candle[]): 
       };
     }
 
+    case "ParabolicSAR": {
+      const step = Math.max(0.001, Math.min(0.5, Number(config.params.step) || 0.02));
+      const maxStep = Math.max(step, Math.min(1.0, Number(config.params.maxStep) || 0.2));
+
+      const sarValues: (number | null)[] = new Array(n).fill(null);
+      const direction: (number | null)[] = new Array(n).fill(null); // 1 = Bullish (dots below), -1 = Bearish (dots above)
+
+      if (n >= 2) {
+        let isUp = candles[1].close >= candles[0].close;
+        let ep = isUp ? candles[0].high : candles[0].low;
+        let sar = isUp ? candles[0].low : candles[0].high;
+        let af = step;
+
+        sarValues[0] = sar;
+        direction[0] = isUp ? 1 : -1;
+
+        for (let i = 1; i < n; i++) {
+          sar = sar + af * (ep - sar);
+
+          if (isUp) {
+            sar = Math.min(sar, candles[i - 1].low);
+            if (i >= 2) {
+              sar = Math.min(sar, candles[i - 2].low);
+            }
+          } else {
+            sar = Math.max(sar, candles[i - 1].high);
+            if (i >= 2) {
+              sar = Math.max(sar, candles[i - 2].high);
+            }
+          }
+
+          if (isUp && candles[i].low < sar) {
+            // Reversal to Bearish
+            isUp = false;
+            sar = Math.max(ep, candles[i].high, candles[i - 1].high);
+            ep = candles[i].low;
+            af = step;
+          } else if (!isUp && candles[i].high > sar) {
+            // Reversal to Bullish
+            isUp = true;
+            sar = Math.min(ep, candles[i].low, candles[i - 1].low);
+            ep = candles[i].high;
+            af = step;
+          } else {
+            // Continue current trend
+            if (isUp && candles[i].high > ep) {
+              ep = candles[i].high;
+              af = Math.min(maxStep, af + step);
+            } else if (!isUp && candles[i].low < ep) {
+              ep = candles[i].low;
+              af = Math.min(maxStep, af + step);
+            }
+          }
+
+          sarValues[i] = sar;
+          direction[i] = isUp ? 1 : -1;
+        }
+      }
+
+      return {
+        times,
+        values: { sar: sarValues, direction },
+        subPlots: [
+          {
+            type: "line",
+            key: "sar",
+            color: config.styles.bullish?.color || "#10b981"
+          }
+        ]
+      };
+    }
+
+    case "Alligator": {
+      const jawPeriod = Math.max(2, Math.floor(Number(config.params.jawPeriod) || 13));
+      const jawShift = Math.max(0, Math.floor(Number(config.params.jawShift) || 8));
+      const teethPeriod = Math.max(2, Math.floor(Number(config.params.teethPeriod) || 8));
+      const teethShift = Math.max(0, Math.floor(Number(config.params.teethShift) || 5));
+      const lipsPeriod = Math.max(2, Math.floor(Number(config.params.lipsPeriod) || 5));
+      const lipsShift = Math.max(0, Math.floor(Number(config.params.lipsShift) || 3));
+
+      const median: number[] = candles.map((c) => (c.high + c.low) / 2);
+      const maxShift = Math.max(jawShift, teethShift, lipsShift);
+
+      const computeShiftedSMMA = (period: number, shift: number): (number | null)[] => {
+        const raw: (number | null)[] = new Array(n).fill(null);
+        if (n >= period) {
+          let sum = 0;
+          for (let i = 0; i < period; i++) {
+            sum += median[i];
+          }
+          let prev = sum / period;
+          raw[period - 1] = prev;
+          for (let i = period; i < n; i++) {
+            prev = (prev * (period - 1) + median[i]) / period;
+            raw[i] = prev;
+          }
+        }
+
+        // Shift forward by `shift` bars (extra future slots appended beyond n-1 for right headroom projection)
+        const out: (number | null)[] = new Array(n + maxShift).fill(null);
+        for (let i = 0; i < n; i++) {
+          if (raw[i] !== null && i + shift < out.length) {
+            out[i + shift] = raw[i];
+          }
+        }
+        return out;
+      };
+
+      const jaw = computeShiftedSMMA(jawPeriod, jawShift);
+      const teeth = computeShiftedSMMA(teethPeriod, teethShift);
+      const lips = computeShiftedSMMA(lipsPeriod, lipsShift);
+
+      return {
+        times,
+        values: { jaw, teeth, lips },
+        subPlots: [
+          {
+            type: "line",
+            key: "jaw",
+            color: config.styles.jaw?.color || "#3b82f6"
+          },
+          {
+            type: "line",
+            key: "teeth",
+            color: config.styles.teeth?.color || "#ef4444"
+          },
+          {
+            type: "line",
+            key: "lips",
+            color: config.styles.lips?.color || "#10b981"
+          }
+        ]
+      };
+    }
+
+    case "ZigZag": {
+      const depth = Math.max(2, Math.floor(Number(config.params.depth) || 5));
+      const deviation = Math.max(0, Number(config.params.deviation ?? 0.1));
+      const minPct = deviation / 100;
+
+      const zigzag: (number | null)[] = new Array(n).fill(null);
+      const pivotTypes: (number | null)[] = new Array(n).fill(null); // 1 = High pivot, -1 = Low pivot
+
+      if (n >= 3) {
+        const minBarGap = Math.max(1, Math.floor(depth / 2));
+
+        // Phase 1: Percentage-deviation swing pivot detection
+        let lastDir = 0; // 1 = last confirmed pivot was HIGH, -1 = last confirmed pivot was LOW
+        let lastPivotIdx = 0;
+
+        let highIdx = 0;
+        let highVal = candles[0].high;
+        let lowIdx = 0;
+        let lowVal = candles[0].low;
+
+        const pivots: { index: number; price: number; type: 1 | -1 }[] = [];
+
+        for (let i = 1; i < n; i++) {
+          const h = candles[i].high;
+          const l = candles[i].low;
+
+          if (lastDir === 0) {
+            if (h > highVal) {
+              highVal = h;
+              highIdx = i;
+            }
+            if (l < lowVal) {
+              lowVal = l;
+              lowIdx = i;
+            }
+
+            const upMove = lowVal > 0 ? (h - lowVal) / lowVal : 0;
+            const downMove = highVal > 0 ? (highVal - l) / highVal : 0;
+
+            if (upMove >= minPct && i - lowIdx >= minBarGap && (minPct > 0 || i >= depth)) {
+              pivots.push({ index: lowIdx, price: lowVal, type: -1 });
+              lastDir = -1;
+              lastPivotIdx = lowIdx;
+              highIdx = i;
+              highVal = h;
+            } else if (downMove >= minPct && i - highIdx >= minBarGap && (minPct > 0 || i >= depth)) {
+              pivots.push({ index: highIdx, price: highVal, type: 1 });
+              lastDir = 1;
+              lastPivotIdx = highIdx;
+              lowIdx = i;
+              lowVal = l;
+            }
+          } else if (lastDir === -1) {
+            // Looking for next HIGH pivot
+            if (h >= highVal) {
+              highVal = h;
+              highIdx = i;
+            } else {
+              const pullback = highVal > 0 ? (highVal - l) / highVal : 0;
+              if (pullback >= minPct && highIdx > lastPivotIdx && i - lastPivotIdx >= minBarGap) {
+                pivots.push({ index: highIdx, price: highVal, type: 1 });
+                lastDir = 1;
+                lastPivotIdx = highIdx;
+                lowIdx = i;
+                lowVal = l;
+              }
+            }
+          } else {
+            // Looking for next LOW pivot
+            if (l <= lowVal) {
+              lowVal = l;
+              lowIdx = i;
+            } else {
+              const rebound = lowVal > 0 ? (h - lowVal) / lowVal : 0;
+              if (rebound >= minPct && lowIdx > lastPivotIdx && i - lastPivotIdx >= minBarGap) {
+                pivots.push({ index: lowIdx, price: lowVal, type: -1 });
+                lastDir = -1;
+                lastPivotIdx = lowIdx;
+                highIdx = i;
+                highVal = h;
+              }
+            }
+          }
+        }
+
+        // Append developing final swing leg so ZigZag reaches current price action
+        if (lastDir === -1 && highIdx > lastPivotIdx) {
+          pivots.push({ index: highIdx, price: highVal, type: 1 });
+        } else if (lastDir === 1 && lowIdx > lastPivotIdx) {
+          pivots.push({ index: lowIdx, price: lowVal, type: -1 });
+        }
+
+        // Phase 2: Fallback to depth-window local extrema if volatility is below percentage deviation
+        if (pivots.length < 2) {
+          const half = Math.max(1, Math.floor(depth / 2));
+          const rawExt: { index: number; price: number; type: 1 | -1 }[] = [];
+          for (let i = half; i < n - half; i++) {
+            let isLocalHigh = true;
+            let isLocalLow = true;
+            for (let j = i - half; j <= i + half; j++) {
+              if (j === i) continue;
+              if (candles[j].high > candles[i].high) isLocalHigh = false;
+              if (candles[j].low < candles[i].low) isLocalLow = false;
+            }
+            if (isLocalHigh && !isLocalLow) {
+              rawExt.push({ index: i, price: candles[i].high, type: 1 });
+            } else if (isLocalLow && !isLocalHigh) {
+              rawExt.push({ index: i, price: candles[i].low, type: -1 });
+            }
+          }
+
+          pivots.length = 0;
+          for (const pt of rawExt) {
+            if (pivots.length === 0) {
+              pivots.push(pt);
+            } else {
+              const prev = pivots[pivots.length - 1];
+              if (prev.type === pt.type) {
+                if ((pt.type === 1 && pt.price >= prev.price) || (pt.type === -1 && pt.price <= prev.price)) {
+                  pivots[pivots.length - 1] = pt;
+                }
+              } else {
+                pivots.push(pt);
+              }
+            }
+          }
+        }
+
+        for (const p of pivots) {
+          zigzag[p.index] = p.price;
+          pivotTypes[p.index] = p.type;
+        }
+      }
+
+      return {
+        times,
+        values: { zigzag, pivotTypes },
+        subPlots: [
+          {
+            type: "line",
+            key: "zigzag",
+            color: config.styles.zigzag?.color || "#f59e0b"
+          }
+        ]
+      };
+    }
+
     case "RSI": {
       const period = Math.max(1, Number(config.params.period) || 14);
       const source = config.params.source || "close";
@@ -738,6 +1020,46 @@ export const DEFAULT_INDICATOR_CONFIGS: Record<string, Omit<IndicatorConfig, "id
     styles: {
       up: { color: "#10b981", lineWidth: 2, lineStyle: "solid" },
       down: { color: "#ef4444", lineWidth: 2, lineStyle: "solid" }
+    }
+  },
+  ParabolicSAR: {
+    type: "ParabolicSAR",
+    name: "Parabolic SAR",
+    visible: true,
+    isOverlay: true,
+    params: { step: 0.02, maxStep: 0.2 },
+    styles: {
+      bullish: { color: "#10b981", lineWidth: 2, lineStyle: "solid" },
+      bearish: { color: "#ef4444", lineWidth: 2, lineStyle: "solid" }
+    }
+  },
+  Alligator: {
+    type: "Alligator",
+    name: "Alligator",
+    visible: true,
+    isOverlay: true,
+    params: {
+      jawPeriod: 13,
+      jawShift: 8,
+      teethPeriod: 8,
+      teethShift: 5,
+      lipsPeriod: 5,
+      lipsShift: 3
+    },
+    styles: {
+      jaw: { color: "#3b82f6", lineWidth: 2, lineStyle: "solid" },
+      teeth: { color: "#ef4444", lineWidth: 2, lineStyle: "solid" },
+      lips: { color: "#10b981", lineWidth: 2, lineStyle: "solid" }
+    }
+  },
+  ZigZag: {
+    type: "ZigZag",
+    name: "ZigZag",
+    visible: true,
+    isOverlay: true,
+    params: { depth: 5, deviation: 0.1 },
+    styles: {
+      zigzag: { color: "#f59e0b", lineWidth: 2, lineStyle: "solid" }
     }
   },
   RSI: {
