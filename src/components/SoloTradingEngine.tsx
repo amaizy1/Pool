@@ -39,7 +39,7 @@ import {
   isAssetMarketOpen,
   MarketScheduleStatus
 } from "../services/livePriceService";
-import { placeSoloTrade, settleSoloTrade, saveLockedExitPrice, subscribeUserSoloTrades, saveSoloTradingConfig, sanitizeErrorMessage } from "../firebaseService";
+import { placeSoloTrade, requestServerSoloTradeSettlement, subscribeUserSoloTrades, saveSoloTradingConfig, sanitizeErrorMessage } from "../firebaseService";
 import { QuotexProChart } from "./QuotexProChart";
 import { LiveCandlePatternController } from "./LiveCandlePatternController";
 
@@ -391,142 +391,121 @@ export const SoloTradingEngine: React.FC<SoloTradingEngineProps> = ({
     return () => clearInterval(timer);
   }, [hasRunningTrades]);
 
-  // Auto-settle running trades INSTANTLY when countdown reaches 0s (0ms UI latency for live online feeds; waits for server authoritative settler if offline)
+  // Binomo-style Instant Authoritative Server Settlement at exact 00:00 expiry
+  // Never locks a stale local phone price — requests immediate server live-feed lock (~100–250ms)
   useEffect(() => {
     userTrades.forEach((trade) => {
-      if (trade.status === "RUNNING") {
+      if (trade.status === "RUNNING" && !trade.id.startsWith("temp_")) {
         const endTime = new Date(trade.endTime).getTime();
         if (nowTimestamp >= endTime && !settlingTradeIds.current.has(trade.id)) {
           const isOnline = typeof navigator === "undefined" || navigator.onLine;
-          const isFresh = livePriceService.isPriceFresh(trade.tradingSymbol);
-
-          // Anti-Cheat / Anti-Offline Exploit:
-          // If device is offline or price feed is frozen/stale, DO NOT lock in a stale local winning price.
-          // The 24/7 Server-side settler (server.ts) will settle the trade directly with real interbank market rates.
-          if (!isOnline || !isFresh) {
-            console.log(`[Offline / Stale Guard] Trade ${trade.id} reached expiry but device is offline or price is stale. Deferring to 24/7 Authoritative Server Settler...`);
+          if (!isOnline) {
+            // Device is offline: 24/7 server worker settles it on exact expiry second; Firestore syncs on reconnect.
             return;
           }
 
           settlingTradeIds.current.add(trade.id);
+          inFlightOperationsRef.current += 1;
+          lastInFlightActionTimeRef.current = Date.now();
 
-          const currentExitPrice = trade.exitPrice || livePriceService.getPrice(trade.tradingSymbol) || livePrices[trade.tradingSymbol] || trade.entryPrice;
-          
-          // Lock exact exit price in persistent storage immediately at expiry moment
-          saveLockedExitPrice(trade.id, currentExitPrice);
-          
-          // Determine outcome immediately
-          const entry = trade.entryPrice;
-          const exit = currentExitPrice;
-          let outcome: "WON" | "LOST" | "DRAW" = "LOST";
-          let profitOrLoss = -trade.stake;
-          let payout = 0;
-          let isWin = false;
-          let isDraw = false;
+          requestServerSoloTradeSettlement(trade.id, currentUser?.id || trade.userId)
+            .then((res) => {
+              if (res.ok && res.status) {
+                const outcome = res.status;
+                const serverExitPrice = typeof res.exitPrice === "number" ? res.exitPrice : trade.entryPrice;
+                const profitOrLoss = typeof res.profitOrLoss === "number" ? res.profitOrLoss : -trade.stake;
+                const payout = typeof res.payout === "number" ? res.payout : 0;
+                const settledIso = res.settledAt || new Date().toISOString();
 
-          if (trade.tradeType === "CALL") {
-            if (exit > entry) isWin = true;
-            else if (exit === entry) isDraw = true;
-          } else {
-            // PUT
-            if (exit < entry) isWin = true;
-            else if (exit === entry) isDraw = true;
-          }
-
-          if (isWin) {
-            outcome = "WON";
-            const profit = (trade.stake * trade.payoutPercentage) / 100;
-            payout = trade.stake + profit;
-            profitOrLoss = profit;
-          } else if (isDraw && trade.drawRule === "REFUND") {
-            outcome = "DRAW";
-            payout = trade.stake;
-            profitOrLoss = 0;
-          } else {
-            outcome = "LOST";
-            payout = 0;
-            profitOrLoss = -trade.stake;
-          }
-
-          const settledIso = new Date().toISOString();
-
-          // 1. INSTANTLY update state in 0ms (trade immediately disappears from active trades to history)
-          setUserTrades((prev) => {
-            const updated = prev.map((t) =>
-              t.id === trade.id
-                ? {
-                    ...t,
-                    status: outcome,
-                    exitPrice: currentExitPrice,
-                    profitOrLoss,
-                    settledAt: settledIso,
+                // 1. Immediately reflect authoritative server result in UI & local cache
+                setUserTrades((prev) => {
+                  const updated = prev.map((t) =>
+                    t.id === trade.id
+                      ? {
+                          ...t,
+                          status: outcome,
+                          exitPrice: serverExitPrice,
+                          profitOrLoss,
+                          settledAt: settledIso
+                        }
+                      : t
+                  );
+                  if (currentUser?.id) {
+                    try {
+                      localStorage.setItem(`solo_trades_${currentUser.id}`, JSON.stringify(updated));
+                    } catch {}
                   }
-                : t
-            );
-            if (currentUser?.id) {
-              try {
-                localStorage.setItem(`solo_trades_${currentUser.id}`, JSON.stringify(updated));
-              } catch {}
-            }
-            return updated;
-          });
+                  return updated;
+                });
 
-          // 2. Settlement payout is credited immediately to user profile in 0ms (atomic, zero flicker)
-          if (payout > 0 && currentUser) {
-            inFlightOperationsRef.current += 1;
-            lastInFlightActionTimeRef.current = Date.now();
-            const nextAvail = liveBalanceRef.current + payout;
-            liveBalanceRef.current = nextAvail;
-            setLocalLiveBalance(nextAvail);
+                // 2. Apply authoritative server balance immediately (zero double-crediting)
+                if (currentUser) {
+                  let nextAvail: number | null = null;
+                  if (typeof res.newAvailableBalance === "number" && isFinite(res.newAvailableBalance)) {
+                    nextAvail = res.newAvailableBalance;
+                  } else if (!res.alreadySettled && payout > 0) {
+                    nextAvail = liveBalanceRef.current + payout;
+                  }
 
-            if (onUpdateProfile) {
-              onUpdateProfile({
-                ...currentUser,
-                availableBalance: nextAvail,
-                balance: nextAvail
-              });
-            }
-          }
+                  if (nextAvail !== null) {
+                    liveBalanceRef.current = nextAvail;
+                    setLocalLiveBalance(nextAvail);
+                    if (onUpdateProfile) {
+                      onUpdateProfile({
+                        ...currentUser,
+                        availableBalance: nextAvail,
+                        balance: nextAvail
+                      });
+                    }
+                  }
+                }
 
-          // Trigger outcome notification:
-
-          if (onTriggerNotification) {
-            if (outcome === "WON") {
-              onTriggerNotification(
-                `🎉 SOLO TRADE WON! (+₹${profitOrLoss.toFixed(2)} Profit Credited)`,
-                "success"
-              );
-            } else if (outcome === "DRAW") {
-              onTriggerNotification(`🤝 Solo Trade Draw. Stake ₹${trade.stake} Refunded.`, "info");
-            } else if (outcome === "LOST") {
-              onTriggerNotification(`🔴 Solo Trade Lost (-₹${trade.stake}).`, "error");
-            }
-          }
-
-          console.log(`[Instant Trade Auto-Settled] ID=${trade.id} outcome=${outcome} exitPrice=${currentExitPrice}`);
-
-          // 3. Sync to Firestore in background asynchronously
-          settleSoloTrade(trade.id, currentExitPrice)
-            .then(() => {
-              if (payout > 0) {
-                inFlightOperationsRef.current = Math.max(0, inFlightOperationsRef.current - 1);
-                lastInFlightActionTimeRef.current = Date.now();
+                // 3. Fire exact outcome notification
+                if (onTriggerNotification) {
+                  if (outcome === "WON") {
+                    onTriggerNotification(
+                      `🎉 SOLO TRADE WON! (+₹${profitOrLoss.toFixed(2)} Profit Credited)`,
+                      "success"
+                    );
+                  } else if (outcome === "DRAW") {
+                    onTriggerNotification(`🤝 Solo Trade Draw. Stake ₹${trade.stake} Refunded.`, "info");
+                  } else if (outcome === "LOST") {
+                    onTriggerNotification(`🔴 Solo Trade Lost (-₹${trade.stake}).`, "error");
+                  }
+                }
+              } else if (res.notExpiredYet) {
+                // Minor client-vs-server clock drift: retry smoothly after remainingMs
+                const waitMs = Math.min(1500, Math.max(250, (res.remainingMs || 300) + 120));
+                setTimeout(() => {
+                  settlingTradeIds.current.delete(trade.id);
+                }, waitMs);
+                return;
+              } else {
+                // Transient error: release lock after 1.2s so either retry or 500ms server worker completes it
+                setTimeout(() => {
+                  settlingTradeIds.current.delete(trade.id);
+                }, 1200);
+                return;
               }
+
+              // Keep lock briefly so duplicate tick doesn't re-trigger while Firestore snapshot settles
+              setTimeout(() => {
+                settlingTradeIds.current.delete(trade.id);
+              }, 3000);
             })
-            .catch((err) => {
-              if (payout > 0) {
-                inFlightOperationsRef.current = Math.max(0, inFlightOperationsRef.current - 1);
-                lastInFlightActionTimeRef.current = Date.now();
-              }
-              console.error(`[Background Firestore Settle Error] Trade ${trade.id}:`, err);
+            .catch(() => {
+              setTimeout(() => {
+                settlingTradeIds.current.delete(trade.id);
+              }, 1200);
             })
             .finally(() => {
-              settlingTradeIds.current.delete(trade.id);
+              inFlightOperationsRef.current = Math.max(0, inFlightOperationsRef.current - 1);
+              lastInFlightActionTimeRef.current = Date.now();
             });
         }
       }
     });
-  }, [userTrades, nowTimestamp, onTriggerNotification, livePrices, currentUser, onUpdateProfile]);
+  }, [userTrades, nowTimestamp, onTriggerNotification, currentUser, onUpdateProfile]);
 
   const currentPrice = livePriceService.getPrice(currentAsset.symbol) || livePrices[currentAsset.symbol] || currentAsset.basePrice;
 

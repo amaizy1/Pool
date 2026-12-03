@@ -7,11 +7,12 @@ import WebSocket, { WebSocketServer } from "ws";
 import { createServer as createViteServer } from "vite";
 import { initializeApp, getApps } from "firebase/app";
 import {
-  getFirestore,
+  initializeFirestore,
   doc,
   getDoc,
   setDoc,
   getDocs,
+  onSnapshot,
   collection,
   query,
   where,
@@ -73,9 +74,11 @@ app.get("/health", (req, res) => {
 });
 
 const firebaseApp = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
-const db = firebaseConfig?.firestoreDatabaseId
-  ? getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId)
-  : getFirestore(firebaseApp);
+// Match client src/firebase.ts exactly: use the (default) Firestore database where all live users, wallets & solo_trades reside
+const db = initializeFirestore(firebaseApp, {
+  experimentalForceLongPolling: true,
+  ignoreUndefinedProperties: true
+});
 
 // =========================================================================
 // 1. SERVER-SIDE LIVE MARKET PRICE CACHE (Binance WS, Deriv WS, Yahoo/Gold API)
@@ -770,11 +773,349 @@ function startServerDerivWS() {
 // Price feeds are started immediately after httpServer.listen() binds the port (see startServer)
 
 // =========================================================================
-// 2. 24/7 SERVER-SIDE AUTHORITATIVE TRADE AUTO-SETTLER (ANTI-OFFLINE EXPLOIT)
+// 2. 24/7 INSTANT SERVER-SIDE AUTHORITATIVE TRADE SETTLER (BINOMO-STYLE)
 // =========================================================================
-const serverSettlingTradeIds = new Set<string>();
+interface AuthoritativeSettleResult {
+  ok: boolean;
+  alreadySettled?: boolean;
+  notExpiredYet?: boolean;
+  remainingMs?: number;
+  status?: "WON" | "LOST" | "DRAW";
+  exitPrice?: number;
+  profitOrLoss?: number;
+  payout?: number;
+  settledAt?: string;
+  newAvailableBalance?: number;
+  error?: string;
+  httpStatus?: number;
+}
+
+const serverSettlingPromises = new Map<string, Promise<AuthoritativeSettleResult>>();
+let isServerSettlerRunning = false;
+
+async function resolveAuthoritativeServerExitPrice(
+  tradingSymbol?: string,
+  assetPair?: string
+): Promise<number | null> {
+  // 1. Live Server WS Cache (Binance @trade/@bookTicker & Deriv WS — 0ms)
+  const fromWs =
+    (tradingSymbol ? getServerPrice(tradingSymbol) : null) ||
+    (assetPair ? getServerPrice(assetPair) : null);
+  if (typeof fromWs === "number" && isFinite(fromWs) && fromWs > 0) {
+    return fromWs;
+  }
+
+  // 2. Server Forex / Commodities Rate Cache
+  const cleanSym = (tradingSymbol || assetPair || "")
+    .toUpperCase()
+    .replace(/^(FX:|OANDA:|TVC:|BINANCE:|CAPITALCOM:|CURRENCYCOM:|DERIV:)/, "")
+    .replace(/[^A-Z0-9]/g, "");
+
+  const fromForex = cachedForexRates[cleanSym] || (assetPair ? cachedForexRates[assetPair] : null);
+  if (typeof fromForex === "number" && isFinite(fromForex) && fromForex > 0) {
+    return fromForex;
+  }
+
+  // 3. Direct Server-Side Spot Fetch for USDT Crypto Pairs (hardened allowlisted host)
+  if (/^[A-Z0-9]{4,14}USDT$/.test(cleanSym)) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 2000);
+    try {
+      const resp = await fetch(
+        `https://api.binance.com/api/v3/ticker/price?symbol=${encodeURIComponent(cleanSym)}`,
+        { signal: controller.signal }
+      );
+      if (resp.ok) {
+        const data: any = await resp.json();
+        const parsed = parseFloat(data?.price);
+        if (isFinite(parsed) && parsed > 0) {
+          setServerPrice(cleanSym, parsed);
+          return parsed;
+        }
+      }
+    } catch {
+      // Fallback gracefully if upstream REST times out
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  // 4. On-demand Forex/Metals refresh if cache is cold (e.g., right after server restart)
+  if (!/USDT$/.test(cleanSym)) {
+    try {
+      await updateOfficialTradingViewQuotes();
+      const refreshed =
+        (tradingSymbol ? getServerPrice(tradingSymbol) : null) ||
+        cachedForexRates[cleanSym] ||
+        cachedForexRates[`FX:${cleanSym}`] ||
+        (assetPair ? getServerPrice(assetPair) : null);
+      if (typeof refreshed === "number" && isFinite(refreshed) && refreshed > 0) {
+        return refreshed;
+      }
+    } catch {
+      // Ignore refresh failure
+    }
+  }
+
+  return null;
+}
+
+async function settleSingleSoloTradeAuthoritative(
+  tradeId: string,
+  expectedUserId?: string
+): Promise<AuthoritativeSettleResult> {
+  const existingPromise = serverSettlingPromises.get(tradeId);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const workPromise = (async (): Promise<AuthoritativeSettleResult> => {
+    try {
+      const tradeRef = doc(db, "solo_trades", tradeId);
+      const preSnap = await getDoc(tradeRef);
+      if (!preSnap.exists()) {
+        return { ok: false, error: "Trade not found.", httpStatus: 404 };
+      }
+
+      const preTrade = preSnap.data();
+      if (expectedUserId && preTrade.userId !== expectedUserId) {
+        return { ok: false, error: "Unauthorized trade access.", httpStatus: 403 };
+      }
+
+      if (preTrade.status !== "RUNNING") {
+        const payoutVal =
+          preTrade.status === "WON"
+            ? Number(preTrade.stake || 0) + Number(preTrade.profitOrLoss || 0)
+            : preTrade.status === "DRAW" && preTrade.drawRule === "REFUND"
+            ? Number(preTrade.stake || 0)
+            : 0;
+        return {
+          ok: true,
+          alreadySettled: true,
+          status: preTrade.status,
+          exitPrice: preTrade.exitPrice,
+          profitOrLoss: preTrade.profitOrLoss,
+          payout: payoutVal,
+          settledAt: preTrade.settledAt
+        };
+      }
+
+      const endTimeMs = new Date(preTrade.endTime).getTime();
+      const now = Date.now();
+      // Allow 300ms clock skew buffer; prevent premature settlement before expiry
+      if (isFinite(endTimeMs) && now < endTimeMs - 300) {
+        return {
+          ok: false,
+          notExpiredYet: true,
+          remainingMs: Math.max(0, endTimeMs - now),
+          httpStatus: 202
+        };
+      }
+
+      // Resolve authoritative live exit price strictly on server (never trust client price)
+      const resolvedExit = await resolveAuthoritativeServerExitPrice(
+        preTrade.tradingSymbol,
+        preTrade.assetPair
+      );
+
+      let txOutcome: AuthoritativeSettleResult = { ok: false, error: "Settlement skipped." };
+
+      await runTransaction(db, async (transaction) => {
+        const currentTradeSnap = await transaction.get(tradeRef);
+        if (!currentTradeSnap.exists()) {
+          txOutcome = { ok: false, error: "Trade not found.", httpStatus: 404 };
+          return;
+        }
+        const currentTrade = currentTradeSnap.data();
+        if (expectedUserId && currentTrade.userId !== expectedUserId) {
+          txOutcome = { ok: false, error: "Unauthorized trade access.", httpStatus: 403 };
+          return;
+        }
+
+        if (currentTrade.status !== "RUNNING") {
+          const payoutVal =
+            currentTrade.status === "WON"
+              ? Number(currentTrade.stake || 0) + Number(currentTrade.profitOrLoss || 0)
+              : currentTrade.status === "DRAW" && currentTrade.drawRule === "REFUND"
+              ? Number(currentTrade.stake || 0)
+              : 0;
+          txOutcome = {
+            ok: true,
+            alreadySettled: true,
+            status: currentTrade.status,
+            exitPrice: currentTrade.exitPrice,
+            profitOrLoss: currentTrade.profitOrLoss,
+            payout: payoutVal,
+            settledAt: currentTrade.settledAt
+          };
+          return;
+        }
+
+        const entry = Number(currentTrade.entryPrice);
+        const exit =
+          typeof resolvedExit === "number" && isFinite(resolvedExit) && resolvedExit > 0
+            ? resolvedExit
+            : entry;
+
+        let isWin = false;
+        let isDraw = false;
+
+        if (currentTrade.tradeType === "CALL") {
+          if (exit > entry) isWin = true;
+          else if (exit === entry) isDraw = true;
+        } else {
+          // PUT
+          if (exit < entry) isWin = true;
+          else if (exit === entry) isDraw = true;
+        }
+
+        let finalOutcome: "WON" | "LOST" | "DRAW" = "LOST";
+        let finalProfitOrLoss = -Number(currentTrade.stake || 0);
+        let finalPayout = 0;
+
+        if (isWin) {
+          finalOutcome = "WON";
+          const profit = (Number(currentTrade.stake || 0) * (Number(currentTrade.payoutPercentage) || 85)) / 100;
+          finalPayout = Number(currentTrade.stake || 0) + profit;
+          finalProfitOrLoss = profit;
+        } else if (isDraw && currentTrade.drawRule === "REFUND") {
+          finalOutcome = "DRAW";
+          finalPayout = Number(currentTrade.stake || 0);
+          finalProfitOrLoss = 0;
+        } else {
+          finalOutcome = "LOST";
+          finalPayout = 0;
+          finalProfitOrLoss = -Number(currentTrade.stake || 0);
+        }
+
+        const settledIso = new Date().toISOString();
+        const userRef = doc(db, "users", currentTrade.userId);
+
+        // Step 1: Execute ALL reads before any writes (Firestore Transaction Rule)
+        const uSnap = await transaction.get(userRef);
+        let newAvailableBalance: number | undefined = undefined;
+
+        // Step 2: Execute ALL writes
+        transaction.update(tradeRef, {
+          status: finalOutcome,
+          exitPrice: exit,
+          profitOrLoss: finalProfitOrLoss,
+          settledAt: settledIso
+        });
+
+        if (uSnap && uSnap.exists()) {
+          const uData = uSnap.data();
+          const currAvail = Math.max(0, Number(uData?.availableBalance ?? uData?.balance ?? 0));
+          const currBal = Math.max(0, Number(uData?.balance ?? currAvail));
+
+          if (finalPayout > 0) {
+            newAvailableBalance = currAvail + finalPayout;
+            transaction.update(userRef, {
+              availableBalance: newAvailableBalance,
+              balance: currBal + finalPayout
+            });
+
+            const settleTxId = "tx_solo_set_" + Date.now() + "_" + Math.floor(Math.random() * 100000);
+            const settleTxRef = doc(db, "wallet_transactions", settleTxId);
+            transaction.set(settleTxRef, {
+              id: settleTxId,
+              userId: currentTrade.userId,
+              userEmail: currentTrade.userEmail,
+              userName: currentTrade.userName,
+              type: finalOutcome === "WON" ? "TRADE_PROFIT" : finalOutcome === "DRAW" ? "TRADE_REFUND" : "TRADE_LOSS",
+              amount: finalPayout,
+              status: "APPROVED",
+              createdAt: settledIso,
+              referenceId: tradeId,
+              txDetails: `Solo Option Server Settled (${finalOutcome}): Entry ${entry} -> Exit ${exit} (${currentTrade.assetPair})`
+            });
+          } else {
+            newAvailableBalance = currAvail;
+          }
+        }
+
+        console.log(
+          `[Server Authoritative Auto-Settler] Trade ${tradeId} (${currentTrade.assetPair}) settled -> ${finalOutcome} (Entry: ${entry}, Exit: ${exit}, Payout: ₹${finalPayout})`
+        );
+
+        txOutcome = {
+          ok: true,
+          alreadySettled: false,
+          status: finalOutcome,
+          exitPrice: exit,
+          profitOrLoss: finalProfitOrLoss,
+          payout: finalPayout,
+          settledAt: settledIso,
+          newAvailableBalance
+        };
+      });
+
+      return txOutcome;
+    } catch (err: any) {
+      console.error(`[Server Auto-Settler Error] Trade ${tradeId}:`, err?.message);
+      return { ok: false, error: "Unable to settle trade right now.", httpStatus: 500 };
+    } finally {
+      serverSettlingPromises.delete(tradeId);
+    }
+  })();
+
+  serverSettlingPromises.set(tradeId, workPromise);
+  return workPromise;
+}
+
+const scheduledExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function scheduleExactServerExpiry(tradeId: string, endTimeIso: string) {
+  if (!tradeId || tradeId.startsWith("temp_")) return;
+  const endTimeMs = new Date(endTimeIso).getTime();
+  if (!isFinite(endTimeMs)) return;
+
+  const existing = scheduledExpiryTimers.get(tradeId);
+  if (existing) return;
+
+  const delayMs = Math.max(0, endTimeMs - Date.now());
+  const timer = setTimeout(() => {
+    scheduledExpiryTimers.delete(tradeId);
+    settleSingleSoloTradeAuthoritative(tradeId).catch(() => {});
+  }, delayMs);
+  scheduledExpiryTimers.set(tradeId, timer);
+}
+
+function startRealtimeServerTradeWatcher() {
+  try {
+    const runningQuery = query(collection(db, "solo_trades"), where("status", "==", "RUNNING"));
+    onSnapshot(
+      runningQuery,
+      (snap) => {
+        const activeIds = new Set<string>();
+        snap.docs.forEach((docSnap) => {
+          const tradeId = docSnap.id;
+          const trade = docSnap.data();
+          if (!tradeId || tradeId.startsWith("temp_")) return;
+          activeIds.add(tradeId);
+          scheduleExactServerExpiry(tradeId, trade.endTime);
+        });
+
+        // Clean up timers for trades that already settled or were removed
+        for (const [id, timer] of scheduledExpiryTimers.entries()) {
+          if (!activeIds.has(id)) {
+            clearTimeout(timer);
+            scheduledExpiryTimers.delete(id);
+          }
+        }
+      },
+      (err) => {
+        console.warn("[Server Real-Time Trade Watcher Warning]:", err?.message);
+      }
+    );
+  } catch (err: any) {
+    console.warn("[Server Real-Time Trade Watcher Init Warning]:", err?.message);
+  }
+}
 
 async function autoSettleExpiredSoloTradesServer() {
+  if (isServerSettlerRunning) return;
+  isServerSettlerRunning = true;
   try {
     const tradesCol = collection(db, "solo_trades");
     const q = query(tradesCol, where("status", "==", "RUNNING"));
@@ -783,6 +1124,7 @@ async function autoSettleExpiredSoloTradesServer() {
     if (snap.empty) return;
 
     const now = Date.now();
+    const tasks: Promise<any>[] = [];
 
     for (const docSnap of snap.docs) {
       const trade = docSnap.data();
@@ -791,130 +1133,55 @@ async function autoSettleExpiredSoloTradesServer() {
 
       const endTimeMs = new Date(trade.endTime).getTime();
 
-      // Give client 4s grace period to submit its real-time tick-verified exit price before server fallback
-      if (now >= (endTimeMs + 4000) && !serverSettlingTradeIds.has(tradeId)) {
-        serverSettlingTradeIds.add(tradeId);
-
-        try {
-          const tradeRef = doc(db, "solo_trades", tradeId);
-
-          await runTransaction(db, async (transaction) => {
-            const currentTradeSnap = await transaction.get(tradeRef);
-            if (!currentTradeSnap.exists()) return;
-            const currentTrade = currentTradeSnap.data();
-            if (currentTrade.status !== "RUNNING") return;
-
-            // 1. Check if client already provided verified exit price
-            let officialExitPrice = typeof currentTrade.exitPrice === "number" && !isNaN(currentTrade.exitPrice) && currentTrade.exitPrice > 0
-              ? currentTrade.exitPrice
-              : null;
-
-            // 2. Query live server prices from Binance/Deriv WS cache
-            if (!officialExitPrice) {
-              officialExitPrice = getServerPrice(currentTrade.tradingSymbol) || getServerPrice(currentTrade.assetPair);
-            }
-
-            if (!officialExitPrice) {
-              const cleanSym = currentTrade.tradingSymbol?.replace(/^(FX:|OANDA:|TVC:|BINANCE:)/, "") || "";
-              officialExitPrice = cachedForexRates[cleanSym] || cachedForexRates[currentTrade.assetPair] || null;
-            }
-
-            // 3. If still not found, fallback to entryPrice only as a last resort
-            if (!officialExitPrice) {
-              officialExitPrice = currentTrade.entryPrice;
-            }
-
-            const entry = currentTrade.entryPrice;
-            const exit = officialExitPrice;
-            let isWin = false;
-            let isDraw = false;
-
-            if (currentTrade.tradeType === "CALL") {
-              if (exit > entry) isWin = true;
-              else if (exit === entry) isDraw = true;
-            } else {
-              // PUT
-              if (exit < entry) isWin = true;
-              else if (exit === entry) isDraw = true;
-            }
-
-            let finalOutcome: "WON" | "LOST" | "DRAW" = "LOST";
-            let finalProfitOrLoss = -currentTrade.stake;
-            let finalPayout = 0;
-
-            if (isWin) {
-              finalOutcome = "WON";
-              const profit = (currentTrade.stake * (currentTrade.payoutPercentage || 85)) / 100;
-              finalPayout = currentTrade.stake + profit;
-              finalProfitOrLoss = profit;
-            } else if (isDraw && currentTrade.drawRule === "REFUND") {
-              finalOutcome = "DRAW";
-              finalPayout = currentTrade.stake;
-              finalProfitOrLoss = 0;
-            } else {
-              finalOutcome = "LOST";
-              finalPayout = 0;
-              finalProfitOrLoss = -currentTrade.stake;
-            }
-
-            const settledIso = new Date().toISOString();
-            const userRef = doc(db, "users", currentTrade.userId);
-
-            // Step 1: Execute ALL reads before any writes (Firestore Transaction Rule)
-            let uSnap = null;
-            if (finalPayout > 0) {
-              uSnap = await transaction.get(userRef);
-            }
-
-            // Step 2: Execute ALL writes
-            transaction.update(tradeRef, {
-              status: finalOutcome,
-              exitPrice: exit,
-              profitOrLoss: finalProfitOrLoss,
-              settledAt: settledIso
-            });
-
-            if (finalPayout > 0 && uSnap && uSnap.exists()) {
-              const uData = uSnap.data();
-              const currAvail = Math.max(0, uData?.availableBalance ?? uData?.balance ?? 0);
-              const currBal = Math.max(0, uData?.balance ?? currAvail);
-              transaction.update(userRef, {
-                availableBalance: currAvail + finalPayout,
-                balance: currBal + finalPayout
-              });
-
-              const settleTxId = "tx_solo_set_" + Date.now() + "_" + Math.floor(Math.random() * 100000);
-              const settleTxRef = doc(db, "wallet_transactions", settleTxId);
-              transaction.set(settleTxRef, {
-                id: settleTxId,
-                userId: currentTrade.userId,
-                userEmail: currentTrade.userEmail,
-                userName: currentTrade.userName,
-                type: finalOutcome === "WON" ? "TRADE_PROFIT" : finalOutcome === "DRAW" ? "TRADE_REFUND" : "TRADE_LOSS",
-                amount: finalPayout > 0 ? finalPayout : currentTrade.stake,
-                status: "APPROVED",
-                createdAt: settledIso,
-                referenceId: tradeId,
-                txDetails: `Solo Option Server Settled (${finalOutcome}): Entry ${entry} -> Exit ${exit} (${currentTrade.assetPair})`
-              });
-            }
-
-            console.log(`[Server Authoritative Auto-Settler] Trade ${tradeId} (${currentTrade.assetPair}) settled -> ${finalOutcome} (Entry: ${entry}, Exit: ${exit}, Payout: ₹${finalPayout})`);
-          });
-        } catch (err: any) {
-          console.error(`[Server Auto-Settler Error] Trade ${tradeId}:`, err?.message);
-        } finally {
-          serverSettlingTradeIds.delete(tradeId);
-        }
+      // Instant 0s authoritative server settlement right at expiry (no 4s wait)
+      if (isFinite(endTimeMs) && now >= endTimeMs && !serverSettlingPromises.has(tradeId)) {
+        tasks.push(settleSingleSoloTradeAuthoritative(tradeId));
+      } else if (isFinite(endTimeMs) && endTimeMs > now) {
+        scheduleExactServerExpiry(tradeId, trade.endTime);
       }
+    }
+
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
     }
   } catch (err: any) {
     console.error("[Server Auto-Settler Worker Error]:", err?.message);
+  } finally {
+    isServerSettlerRunning = false;
   }
 }
 
-// Run server authoritative trade settler every 1 second continuously
-setInterval(autoSettleExpiredSoloTradesServer, 1000);
+// Start real-time event-driven exact-expiry watcher (0ms delay, zero idle polling quota) + 15s safety sweep
+startRealtimeServerTradeWatcher();
+setTimeout(autoSettleExpiredSoloTradesServer, 2000);
+setInterval(autoSettleExpiredSoloTradesServer, 15000);
+
+/**
+ * API: Instant Authoritative Solo Trade Settlement (Binomo-style 0s server lock)
+ * Called by client right at 00:00 expiry; exit price is ALWAYS determined by server live feed.
+ */
+app.post("/api/solo/settle", async (req, res) => {
+  try {
+    const rawTradeId = req.body?.tradeId;
+    const rawUserId = req.body?.userId;
+
+    if (typeof rawTradeId !== "string" || !/^[A-Za-z0-9_-]{4,128}$/.test(rawTradeId.trim())) {
+      return res.status(400).json({ ok: false, error: "Valid tradeId is required." });
+    }
+    if (rawUserId !== undefined && (typeof rawUserId !== "string" || rawUserId.trim().length > 128)) {
+      return res.status(400).json({ ok: false, error: "Invalid userId." });
+    }
+
+    const tradeId = rawTradeId.trim();
+    const userId = typeof rawUserId === "string" && rawUserId.trim() ? rawUserId.trim() : undefined;
+
+    const result = await settleSingleSoloTradeAuthoritative(tradeId, userId);
+    const statusCode = result.httpStatus || (result.ok ? 200 : 400);
+    return res.status(statusCode).json(result);
+  } catch {
+    return res.status(500).json({ ok: false, error: "Failed to process trade settlement." });
+  }
+});
 
 /**
  * API: Generate or Regenerate Secure Login PIN for a User

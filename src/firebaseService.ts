@@ -3984,25 +3984,73 @@ async function executeSoloTradeSettlement(
   throw lastErr;
 }
 
+export interface ServerSoloSettleResponse {
+  ok: boolean;
+  alreadySettled?: boolean;
+  notExpiredYet?: boolean;
+  remainingMs?: number;
+  status?: "WON" | "LOST" | "DRAW";
+  exitPrice?: number;
+  profitOrLoss?: number;
+  payout?: number;
+  settledAt?: string;
+  newAvailableBalance?: number;
+  error?: string;
+}
+
+/**
+ * Request instant Binomo-style authoritative server settlement for an expired solo trade.
+ * Exit price & win/loss are determined 100% by the server's live market feed (never client stale price).
+ */
+export async function requestServerSoloTradeSettlement(
+  tradeId: string,
+  userId?: string
+): Promise<ServerSoloSettleResponse> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
+  try {
+    const resp = await fetch("/api/solo/settle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tradeId, userId }),
+      signal: controller.signal
+    });
+    const data = (await resp.json()) as ServerSoloSettleResponse;
+    return data;
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: err?.name === "AbortError" ? "Settlement request timed out." : (err?.message || "Network error")
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 const autoSettlingTradeIds = new Set<string>();
 
 export function autoSettleExpiredTrades(trades: SoloTrade[]) {
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    return;
+  }
   const now = Date.now();
   trades.forEach((t) => {
     if (t.status === "RUNNING" && !t.id.startsWith("temp_") && !t.id.startsWith("tx_solo_inv_")) {
       const endTime = new Date(t.endTime).getTime();
       if (now >= endTime && !autoSettlingTradeIds.has(t.id) && !settledTradeIdsSet.has(t.id)) {
         autoSettlingTradeIds.add(t.id);
-        const lockedPrice = getLockedExitPrice(t.id);
-        const exitPrice = lockedPrice ?? t.exitPrice ?? livePriceService.getPrice(t.tradingSymbol);
-        console.log(`[Background Auto-Settling] Trade ${t.id} expired at ${t.endTime}. Auto-settling with exit price ${exitPrice} (Locked: ${lockedPrice})...`);
-        settleSoloTrade(t.id, exitPrice)
-          .then(() => {
-            clearLockedExitPrice(t.id);
+        requestServerSoloTradeSettlement(t.id, t.userId)
+          .then((res) => {
+            if (res.ok) {
+              settledTradeIdsSet.add(t.id);
+              clearLockedExitPrice(t.id);
+            } else {
+              // Retryable (e.g. slight clock skew or transient network); clear lock so next cycle/server worker handles it
+              setTimeout(() => autoSettlingTradeIds.delete(t.id), 1000);
+            }
           })
-          .catch((err) => {
-            console.warn(`[Background Auto-Settling Error] Trade ${t.id}:`, err);
-            autoSettlingTradeIds.delete(t.id);
+          .catch(() => {
+            setTimeout(() => autoSettlingTradeIds.delete(t.id), 1000);
           });
       }
     }

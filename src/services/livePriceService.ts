@@ -596,6 +596,11 @@ class LivePriceManager {
   private centralReconnectTimer: any = null;
   private centralSub: { symbol: string; cleanSymbol: string; timeframeSec: number } | null = null;
   private lastCentralTickForActiveSubMs: number = 0;
+  private lastCentralMsgMs: number = 0;
+  private lastBinanceMsgMs: number = 0;
+  private lastDerivMsgMs: number = 0;
+  private lastTvMsgMs: number = 0;
+  private lastForceReconnectMs: number = 0;
   private centralCandleListeners: Set<CentralCandleListener> = new Set();
   private derivWs: WebSocket | null = null;
   private isDerivWsConnected = false;
@@ -948,6 +953,7 @@ class LivePriceManager {
       };
 
       ws.onmessage = (event) => {
+        this.lastCentralMsgMs = Date.now();
         try {
           const msg = JSON.parse(event.data);
           if (!msg || typeof msg !== "object") return;
@@ -1125,15 +1131,54 @@ class LivePriceManager {
     }
   }
 
-  /**
-   * Reconnects and refreshes WebSockets and REST feeds immediately when user resumes app
-   */
-  public reconnectAndRefresh() {
+  private forceCloseSocket(socket: WebSocket | null) {
+    if (!socket) return;
     try {
-      // 0a. Re-verify Central Server Authoritative WS (/ws/market)
-      if (!this.centralWs || this.centralWs.readyState !== WebSocket.OPEN) {
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onerror = null;
+      socket.onclose = null;
+      if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+        socket.close();
+      }
+    } catch (_) {}
+  }
+
+  /**
+   * Reconnects and refreshes WebSockets and REST feeds immediately when user resumes app.
+   * When forceAll=true (e.g. returning from another mobile app) or a socket has gone silent ("zombie" half-open socket),
+   * the stale socket is forcefully torn down and replaced with a fresh live connection.
+   */
+  public reconnectAndRefresh(forceAll: boolean = false) {
+    try {
+      const now = Date.now();
+      // Debounce rapid back-to-back focus + visibilitychange events within 800ms
+      if (forceAll && now - this.lastForceReconnectMs < 800) {
+        return;
+      }
+      if (forceAll) {
+        this.lastForceReconnectMs = now;
+      }
+
+      const STALE_SOCKET_MS = 4500;
+
+      // 0a. Central Server Authoritative WS (/ws/market)
+      const centralStale =
+        forceAll ||
+        !this.centralWs ||
+        this.centralWs.readyState !== WebSocket.OPEN ||
+        (this.lastCentralMsgMs > 0 && now - this.lastCentralMsgMs > STALE_SOCKET_MS);
+
+      if (centralStale) {
+        if (this.centralPingInterval) {
+          clearInterval(this.centralPingInterval);
+          this.centralPingInterval = null;
+        }
+        this.forceCloseSocket(this.centralWs);
+        this.centralWs = null;
+        this.isCentralWsConnected = false;
         this.startCentralMarketWebSocket();
-      } else if (this.centralSub) {
+      } else if (this.centralSub && this.centralWs) {
         try {
           this.centralWs.send(JSON.stringify({
             type: "subscribe",
@@ -1143,30 +1188,66 @@ class LivePriceManager {
         } catch (_) {}
       }
 
-      // 0b. Re-verify TradingView WebSocket
-      if (!this.tvWs || this.tvWs.readyState !== WebSocket.OPEN) {
+      // 0b. TradingView WebSocket
+      const tvStale =
+        forceAll ||
+        !this.tvWs ||
+        this.tvWs.readyState !== WebSocket.OPEN ||
+        (this.lastTvMsgMs > 0 && now - this.lastTvMsgMs > STALE_SOCKET_MS * 2);
+
+      if (tvStale) {
+        this.forceCloseSocket(this.tvWs);
+        this.tvWs = null;
+        this.isTvWsConnected = false;
         this.startTradingViewWebSocket();
       }
 
-      // 1. Re-verify Deriv WebSocket
-      if (!this.derivWs || this.derivWs.readyState !== WebSocket.OPEN) {
+      // 1. Deriv WebSocket
+      const derivStale =
+        forceAll ||
+        !this.derivWs ||
+        this.derivWs.readyState !== WebSocket.OPEN ||
+        (this.lastDerivMsgMs > 0 && now - this.lastDerivMsgMs > STALE_SOCKET_MS * 2);
+
+      if (derivStale) {
+        if (this.derivPingInterval) {
+          clearInterval(this.derivPingInterval);
+          this.derivPingInterval = null;
+        }
+        this.forceCloseSocket(this.derivWs);
+        this.derivWs = null;
+        this.isDerivWsConnected = false;
         this.startDerivWebSocket();
-      } else {
+      } else if (this.derivWs) {
         try {
           this.derivWs.send(JSON.stringify({ ping: 1 }));
         } catch (_) {}
       }
 
-      // 2. Re-verify Binance WebSocket
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      // 2. Binance WebSocket
+      const binanceStale =
+        forceAll ||
+        !this.ws ||
+        this.ws.readyState !== WebSocket.OPEN ||
+        (this.lastBinanceMsgMs > 0 && now - this.lastBinanceMsgMs > STALE_SOCKET_MS);
+
+      if (binanceStale) {
+        if (this.binancePingInterval) {
+          clearInterval(this.binancePingInterval);
+          this.binancePingInterval = null;
+        }
+        this.forceCloseSocket(this.ws);
+        this.ws = null;
+        this.isWsConnected = false;
         this.startBinanceWebSocket();
-      } else {
+      } else if (this.ws) {
         try {
           this.ws.send(JSON.stringify({ method: "PING" }));
         } catch (_) {}
       }
 
-      // 3. Immediately poll fresh REST spot rates
+      // 3. Immediately re-sync server clock & poll fresh REST spot rates
+      this.syncServerWallClock();
       this.fetchAllLivePricesREST();
     } catch (e) {
       console.warn("Error during reconnectAndRefresh:", e);
@@ -1476,6 +1557,7 @@ class LivePriceManager {
       };
 
       this.ws.onmessage = (event) => {
+        this.lastBinanceMsgMs = Date.now();
         try {
           const message = JSON.parse(event.data);
           const now = Date.now();
@@ -1662,6 +1744,7 @@ class LivePriceManager {
       };
 
       this.tvWs.onmessage = (event) => {
+        this.lastTvMsgMs = Date.now();
         const raw = event.data?.toString() || "";
         const parts = raw.split(/~m~\d+~m~/).filter(Boolean);
         for (const p of parts) {
@@ -1825,6 +1908,7 @@ class LivePriceManager {
       };
 
       this.derivWs.onmessage = (event) => {
+        this.lastDerivMsgMs = Date.now();
         try {
           const data = JSON.parse(event.data);
 
@@ -2034,36 +2118,56 @@ class LivePriceManager {
   // 3. Automated Staleness Monitor: Calmly verifies the active chart symbol and requests fresh quotes if quiet
   private startStalenessMonitor() {
     this.freshnessCheckIntervalId = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (typeof navigator !== "undefined" && !navigator.onLine) return;
+
       const now = Date.now();
-      // Only monitor active chart symbol if quiet for > 15 seconds
+
+      // Zombie WebSocket Watchdog: if no real inbound tick has arrived in > 6 seconds while tab is visible,
+      // automatically tear down and revive any half-open mobile OS sockets.
+      if (this.lastRealInboundTickTime > 0 && now - this.lastRealInboundTickTime > 6000) {
+        this.reconnectAndRefresh(false);
+      }
+
+      // Also refresh active forex/metal symbol if quiet for > 12 seconds
       if (this.activeChartDerivSymbol) {
         const lastTs = this.lastRealInboundBySymbol[this.activeChartDerivSymbol] || 0;
-        if (now - lastTs > 15000) {
+        if (now - lastTs > 12000) {
           this.fetchLivePriceForSymbol(this.activeChartDerivSymbol);
         }
       }
-    }, 10000);
+    }, 4000);
   }
 
   /**
-   * Check if the live price for a given asset is fresh (received recently) and not stale/frozen
+   * Check if the live price for a given asset is genuinely fresh (received recently) and not stale/frozen.
+   * Strictly returns false when no recent live tick has arrived (never masks stale prices).
    */
-  public isPriceFresh(symbol?: string, maxAgeMs: number = 45000): boolean {
-    if (!symbol) return true;
+  public isPriceFresh(symbol?: string, maxAgeMs: number = 8000): boolean {
     if (typeof navigator !== "undefined" && !navigator.onLine) {
       return false;
     }
-    const raw = symbol.toUpperCase().trim().replace(/^(BINANCE:|OANDA:|FX:|TVC:|CAPITALCOM:|CURRENCYCOM:|GLOBALPRIME:|FX_IDC:|FOREXCOM:|NSE:|DERIV:)/, "").replace(/[^A-Z0-9]/g, "");
+    const now = Date.now();
+    if (!symbol) {
+      return this.lastRealInboundTickTime > 0 && now - this.lastRealInboundTickTime < maxAgeMs;
+    }
+    const raw = symbol
+      .toUpperCase()
+      .trim()
+      .replace(/^(BINANCE:|OANDA:|FX:|TVC:|CAPITALCOM:|CURRENCYCOM:|GLOBALPRIME:|FX_IDC:|FOREXCOM:|NSE:|DERIV:)/, "")
+      .replace(/[^A-Z0-9]/g, "");
     const variants = getSymbolVariants(symbol);
     for (const v of variants) {
+      const realTs = this.lastRealInboundBySymbol[v];
+      if (realTs && now - realTs < maxAgeMs) return true;
       const ts = this.lastUpdateTimestamps[v];
-      if (ts && Date.now() - ts < maxAgeMs) return true;
+      if (ts && now - ts < maxAgeMs) return true;
     }
+    const lastRealTs = this.lastRealInboundBySymbol[raw] || 0;
+    if (lastRealTs > 0 && now - lastRealTs < maxAgeMs) return true;
     const lastTs = this.lastUpdateTimestamps[raw] || 0;
-    if (lastTs > 0 && Date.now() - lastTs < maxAgeMs) return true;
-    if (this.lastPriceUpdateTime && Date.now() - this.lastPriceUpdateTime < maxAgeMs) return true;
-    const price = this.getPrice(symbol);
-    return price > 0;
+    if (lastTs > 0 && now - lastTs < maxAgeMs) return true;
+    return false;
   }
 
   public getPriceAgeMs(symbol: string): number {

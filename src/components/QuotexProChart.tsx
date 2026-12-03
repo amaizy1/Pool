@@ -338,27 +338,8 @@ export const QuotexProChart: React.FC<QuotexProChartProps> = ({
         candleHistoryCacheRef.current.set(cacheKey, [...all]);
         setCandlesVersion((v) => v + 1);
       } else {
-        // Gap was larger than 1 candle (e.g. initial load, tab was asleep, or network lag)
-        // Immediately bridge the timeline forward to current active second so chart is NEVER frozen in the past!
-        let prevCl = last.close > 0 ? last.close : currentPrice;
-        for (let t = last.time + timeframeSec; t <= currentCandlePeriodSec; t += timeframeSec) {
-          const isCurrent = t === currentCandlePeriodSec;
-          const openP = prevCl;
-          const cl = isCurrent ? currentPrice : prevCl;
-          all.push({
-            time: t,
-            open: openP,
-            high: Math.max(openP, cl),
-            low: Math.min(openP, cl),
-            close: cl,
-            volume: 1
-          });
-          prevCl = cl;
-        }
-        while (all.length > 300) all.shift();
-        const cacheKey = `${currentSymbol}_${timeframeSec}`;
-        candleHistoryCacheRef.current.set(cacheKey, [...all]);
-        setCandlesVersion((v) => v + 1);
+        // Gap was larger than 1 candle (e.g. app was in background on mobile or network dropped).
+        // Do NOT fabricate flat horizontal dot candles — immediately pull real missed candles from server/exchange!
         syncMissingKlinesRef.current();
       }
     }
@@ -367,6 +348,8 @@ export const QuotexProChart: React.FC<QuotexProChartProps> = ({
   // Live Candle Countdown Timer & Wall-Clock Heartbeat Synchronizer
   // Counts down from (timeframeSec - 1) down to 00:00 (exact candle close)
   useEffect(() => {
+    let lastStaleSyncTriggerMs = 0;
+
     const updateCountdown = () => {
       if (!isOnlineRef.current) {
         setCandleCountdown("OFFLINE");
@@ -386,8 +369,21 @@ export const QuotexProChart: React.FC<QuotexProChartProps> = ({
 
       const activeP = targetPriceRef.current || renderPriceRef.current || 0;
       const expectedKey = `${currentSymbol}_${timeframeSec}`;
-      if (activeP > 0 && !livePriceService.isCentralStreamConnected() && loadedKeyRef.current === expectedKey) {
-        rolloverCandleIfNeeded(nowSec, activeP);
+      if (activeP > 0 && loadedKeyRef.current === expectedKey) {
+        const isLiveFeedFresh = livePriceService.isPriceFresh(currentSymbol, 6000);
+        if (isLiveFeedFresh && !livePriceService.isCentralStreamConnected()) {
+          rolloverCandleIfNeeded(nowSec, activeP);
+        } else if (
+          !isLiveFeedFresh &&
+          typeof document !== "undefined" &&
+          document.visibilityState === "visible" &&
+          Date.now() - lastStaleSyncTriggerMs > 4500
+        ) {
+          // Live stream is stale (e.g. zombie mobile socket) — revive socket & pull real candles instead of drawing flat dots
+          lastStaleSyncTriggerMs = Date.now();
+          livePriceService.reconnectAndRefresh(false);
+          syncMissingKlinesRef.current();
+        }
       }
     };
 
@@ -943,28 +939,44 @@ export const QuotexProChart: React.FC<QuotexProChartProps> = ({
   }, [syncMissingKlines]);
 
   useEffect(() => {
-    const handleResume = () => {
-      if (document.visibilityState === "visible") {
-        livePriceService.reconnectAndRefresh();
-        syncMissingKlines();
-      }
+    let followUpTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastResumeHandledMs = 0;
+
+    const triggerBinomoInstantResume = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastResumeHandledMs < 600) return;
+      lastResumeHandledMs = now;
+
+      // 1. Force-teardown any zombie half-open mobile WebSockets and open fresh streams immediately
+      livePriceService.clearCandleCache(currentSymbol, timeframeSec);
+      livePriceService.reconnectAndRefresh(true);
+
+      // 2. Immediately fetch real missed candles from server/exchange
+      syncMissingKlines();
+
+      // 3. Follow-up sync 1.2s later to guarantee freshly closed background candles are locked in cleanly
+      if (followUpTimer) clearTimeout(followUpTimer);
+      followUpTimer = setTimeout(() => {
+        if (typeof document === "undefined" || document.visibilityState === "visible") {
+          syncMissingKlines();
+        }
+      }, 1200);
     };
 
-    const handleFocus = () => {
-      if (document.visibilityState === "visible") {
-        livePriceService.reconnectAndRefresh();
-        syncMissingKlines();
-      }
-    };
-
-    document.addEventListener("visibilitychange", handleResume);
-    window.addEventListener("focus", handleFocus);
+    document.addEventListener("visibilitychange", triggerBinomoInstantResume);
+    window.addEventListener("focus", triggerBinomoInstantResume);
+    window.addEventListener("pageshow", triggerBinomoInstantResume);
+    window.addEventListener("online", triggerBinomoInstantResume);
 
     return () => {
-      document.removeEventListener("visibilitychange", handleResume);
-      window.removeEventListener("focus", handleFocus);
+      if (followUpTimer) clearTimeout(followUpTimer);
+      document.removeEventListener("visibilitychange", triggerBinomoInstantResume);
+      window.removeEventListener("focus", triggerBinomoInstantResume);
+      window.removeEventListener("pageshow", triggerBinomoInstantResume);
+      window.removeEventListener("online", triggerBinomoInstantResume);
     };
-  }, [syncMissingKlines]);
+  }, [syncMissingKlines, currentSymbol, timeframeSec]);
 
   // Subscribe to Central Server Authoritative Stream (/ws/market) + Seamless Fallback Price Stream
   useEffect(() => {
