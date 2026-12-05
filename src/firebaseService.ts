@@ -16,6 +16,11 @@ import {
 } from "firebase/firestore";
 import { db } from "./firebase";
 import bcrypt from "bcryptjs";
+import {
+  calculateCallPutPoolSettlement,
+  DEFAULT_POOL_COMMISSION_RATE,
+  normalizeCommissionRate
+} from "./utils/callPutPoolMath";
 import { 
   UserProfile, 
   TradePool, 
@@ -24,6 +29,8 @@ import {
   TradeStatus, 
   WalletTransaction,
   TradeType,
+  PoolCommissionConfig,
+  CallPutSettlementSummary,
   WalletTxType,
   WalletTxStatus,
   SupportMessage,
@@ -140,6 +147,73 @@ export async function initializeDatabase() {
 }
 
 /**
+ * Pool Platform Commission Config (Admin-controlled, default 5%)
+ */
+export async function getPoolCommissionConfig(): Promise<PoolCommissionConfig> {
+  try {
+    const snap = await getDoc(doc(db, "app_settings", "pool_commission_config"));
+    if (snap.exists()) {
+      const data = snap.data() as Partial<PoolCommissionConfig>;
+      return {
+        defaultCommissionRate: normalizeCommissionRate(data.defaultCommissionRate),
+        updatedAt: data.updatedAt,
+        updatedBy: data.updatedBy
+      };
+    }
+  } catch (err) {
+    console.warn("Notice reading pool_commission_config:", err);
+  }
+  return { defaultCommissionRate: DEFAULT_POOL_COMMISSION_RATE };
+}
+
+export function subscribePoolCommissionConfig(
+  callback: (config: PoolCommissionConfig) => void
+): () => void {
+  const ref = doc(db, "app_settings", "pool_commission_config");
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists()) {
+        const data = snap.data() as Partial<PoolCommissionConfig>;
+        callback({
+          defaultCommissionRate: normalizeCommissionRate(data.defaultCommissionRate),
+          updatedAt: data.updatedAt,
+          updatedBy: data.updatedBy
+        });
+      } else {
+        callback({ defaultCommissionRate: DEFAULT_POOL_COMMISSION_RATE });
+      }
+    },
+    () => {
+      callback({ defaultCommissionRate: DEFAULT_POOL_COMMISSION_RATE });
+    }
+  );
+}
+
+export async function savePoolCommissionConfig(
+  defaultCommissionRate: number,
+  updatedBy?: string
+): Promise<PoolCommissionConfig> {
+  const safeRate = normalizeCommissionRate(defaultCommissionRate);
+  const payload: PoolCommissionConfig = {
+    defaultCommissionRate: safeRate,
+    updatedAt: new Date().toISOString(),
+    updatedBy: updatedBy || "Admin"
+  };
+  await setDoc(doc(db, "app_settings", "pool_commission_config"), payload, { merge: true });
+  return payload;
+}
+
+export async function updatePoolCommissionRate(
+  poolId: string,
+  commissionRate: number
+): Promise<void> {
+  const safeRate = normalizeCommissionRate(commissionRate);
+  const poolRef = doc(db, "trade_pools", poolId);
+  await setDoc(poolRef, { commissionRate: safeRate }, { merge: true });
+}
+
+/**
  * Creates a new Trade Pool in Firestore
  */
 export async function createNewTradePool(
@@ -155,15 +229,44 @@ export async function createNewTradePool(
   tradingSymbol?: string,
   scheduledExecutionTime?: string,
   timeframe?: string,
-  riskLevel?: RiskLevel
+  riskLevel?: RiskLevel,
+  isCallPutPool?: boolean,
+  commissionRate?: number,
+  tradeDurationSeconds?: number
 ): Promise<string> {
   const poolId = "pool_" + Date.now();
   const createdAt = new Date().toISOString();
   const expiresAt = new Date(Date.now() + timeoutSeconds * 1000).toISOString();
   
+  const isBattle = !!isCallPutPool && !isFreePool;
+  const safeCommissionRate = isBattle ? normalizeCommissionRate(commissionRate) : undefined;
+
+  // Normalize trade expiry duration strictly to supported options: 30s, 1m (60s), 3m (180s), 5m (300s)
+  const allowedDurations = [30, 60, 180, 300];
+  const finalTradeDurationSeconds =
+    typeof tradeDurationSeconds === "number" && allowedDurations.includes(tradeDurationSeconds)
+      ? tradeDurationSeconds
+      : timeframe?.toUpperCase() === "30S"
+      ? 30
+      : timeframe?.toUpperCase() === "3M"
+      ? 180
+      : timeframe?.toUpperCase() === "5M"
+      ? 300
+      : 60;
+  const durationLabel =
+    finalTradeDurationSeconds === 30
+      ? "30S"
+      : finalTradeDurationSeconds === 60
+      ? "1M"
+      : finalTradeDurationSeconds === 180
+      ? "3M"
+      : "5M";
+
   // Randomly select CALL or PUT if not specified
   const finalTradeType = tradeType || (Math.random() > 0.5 ? "CALL" : "PUT");
-  const finalExpectedReturn = expectedReturn !== undefined ? expectedReturn : 15; // default 15%
+  const finalExpectedReturn = isBattle
+    ? Math.round((100 - (safeCommissionRate ?? DEFAULT_POOL_COMMISSION_RATE)) * 100) / 100
+    : (expectedReturn !== undefined ? expectedReturn : 15);
   const finalRiskLevel: RiskLevel = riskLevel || (isFreePool ? "NO_RISK" : "HIGH");
 
   const defaultPairs = [
@@ -176,8 +279,8 @@ export async function createNewTradePool(
 
   const finalAssetPair = assetPair || randomPair.pair;
   const finalTradingSymbol = tradingSymbol || randomPair.symbol;
-  const finalSchedule = scheduledExecutionTime || ("Today at " + new Date(Date.now() + Math.max(300, timeoutSeconds) * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + " (5-Min Candle)");
-  const finalTimeframe = timeframe || "5M";
+  const finalSchedule = scheduledExecutionTime || (`Auto-Start at Funding Expiry (${durationLabel} Live Trade)`);
+  const finalTimeframe = timeframe || durationLabel;
 
   const newPool: TradePool = {
     id: poolId,
@@ -196,6 +299,17 @@ export async function createNewTradePool(
     expectedReturn: finalExpectedReturn,
     isFreePool: !!isFreePool,
     freeRewardAmount: isFreePool ? (freeRewardAmount ?? 10) : 0,
+    ...(isBattle
+      ? {
+          isCallPutPool: true,
+          commissionRate: safeCommissionRate,
+          callTotal: 0,
+          putTotal: 0,
+          callParticipantsCount: 0,
+          putParticipantsCount: 0
+        }
+      : {}),
+    tradeDurationSeconds: finalTradeDurationSeconds,
     assetPair: finalAssetPair,
     tradingSymbol: finalTradingSymbol,
     scheduledExecutionTime: finalSchedule,
@@ -241,7 +355,8 @@ export async function updateTradePoolDetails(
 export async function joinTradePool(
   poolId: string,
   userId: string,
-  amount: number
+  amount: number,
+  selectedSide?: TradeType
 ): Promise<void> {
   if (typeof navigator !== "undefined" && !navigator.onLine) {
     throw new Error("⚠️ Internet Disconnected: Cannot join trade pool while offline. Please check your internet connection.");
@@ -285,6 +400,21 @@ export async function joinTradePool(
       throw new Error("You have already registered for this Free Promo Pool.");
     }
 
+    // 3b. CALL/PUT Battle Pool side validation
+    let chosenSide: TradeType | undefined = undefined;
+    if (pool.isCallPutPool) {
+      const requestedSide: TradeType | undefined = selectedSide || existingParticipant?.side;
+      if (requestedSide !== "CALL" && requestedSide !== "PUT") {
+        throw new Error("Please select either CALL (UP) or PUT (DOWN) side before joining this pool.");
+      }
+      if (existingParticipant?.side && existingParticipant.side !== requestedSide) {
+        throw new Error(
+          `You already joined the ${existingParticipant.side} side in this pool. You can add more funds to ${existingParticipant.side}, but cannot bet both sides in the same pool.`
+        );
+      }
+      chosenSide = requestedSide;
+    }
+
     // 4. Max participants boundary (only enforced for new participants)
     if (!existingParticipant && pool.participantsCount >= pool.maxParticipants) {
       throw new Error(`Maximum participant limit (${pool.maxParticipants}) reached.`);
@@ -295,16 +425,18 @@ export async function joinTradePool(
     if (pool.isFreePool) {
       actualAmount = 0;
     } else {
-      if (amount <= 0) {
+      if (!Number.isFinite(amount) || amount <= 0) {
         throw new Error("Please enter a valid investment amount greater than ₹0.");
       }
       if (!existingParticipant && amount < pool.minContribution) {
         throw new Error(`Minimum initial contribution is ₹${pool.minContribution}.`);
       }
 
-      const remainingNeeded = pool.targetAmount - pool.totalCollected;
-      if (amount > remainingNeeded) {
-        throw new Error(`Contribution of ₹${amount} exceeds remaining needed target ₹${remainingNeeded}.`);
+      if (pool.targetAmount > 0) {
+        const remainingNeeded = pool.targetAmount - pool.totalCollected;
+        if (amount > remainingNeeded) {
+          throw new Error(`Contribution of ₹${amount} exceeds remaining needed target ₹${remainingNeeded}.`);
+        }
       }
 
       // 6. Check wallet Available Balance
@@ -322,20 +454,61 @@ export async function joinTradePool(
     const nextTotal = nextAvailable + nextLocked;
 
     const previousAmount = existingParticipant ? existingParticipant.amount : 0;
-    const newUserTotalAmount = previousAmount + actualAmount;
+    const newUserTotalAmount = Math.round((previousAmount + actualAmount) * 100) / 100;
 
-    const sharePercentage = pool.isFreePool ? 0 : (newUserTotalAmount / pool.targetAmount) * 100;
+    const nextCollected = pool.isFreePool ? 0 : Math.round((pool.totalCollected + actualAmount) * 100) / 100;
+    const shareBase = pool.isCallPutPool ? Math.max(1, nextCollected) : (pool.targetAmount || 1);
+    const sharePercentage = pool.isFreePool ? 0 : (newUserTotalAmount / shareBase) * 100;
+
     const participant: Participant = {
       userId,
       email: user.email,
       userName: user.name || user.email.split("@")[0],
       amount: newUserTotalAmount,
       sharePercentage,
-      joinedAt: existingParticipant ? existingParticipant.joinedAt : new Date().toISOString()
+      joinedAt: existingParticipant ? existingParticipant.joinedAt : new Date().toISOString(),
+      ...(chosenSide ? { side: chosenSide } : {})
     };
 
-    const nextCollected = pool.isFreePool ? 0 : pool.totalCollected + actualAmount;
-    const nextParticipants = { ...pool.participants, [userId]: participant };
+    const nextParticipants: Record<string, Participant> = { ...pool.participants, [userId]: participant };
+
+    // Keep side totals and share percentages exact for CALL/PUT battle pools
+    let nextCallTotal = pool.callTotal || 0;
+    let nextPutTotal = pool.putTotal || 0;
+    let nextCallCount = pool.callParticipantsCount || 0;
+    let nextPutCount = pool.putParticipantsCount || 0;
+
+    if (pool.isCallPutPool) {
+      nextCallTotal = 0;
+      nextPutTotal = 0;
+      nextCallCount = 0;
+      nextPutCount = 0;
+      Object.keys(nextParticipants).forEach((uid) => {
+        const entry = nextParticipants[uid];
+        const entrySide: TradeType = entry.side === "PUT" ? "PUT" : "CALL";
+        if (entrySide === "CALL") {
+          nextCallTotal += entry.amount;
+          nextCallCount += 1;
+        } else {
+          nextPutTotal += entry.amount;
+          nextPutCount += 1;
+        }
+      });
+      nextCallTotal = Math.round(nextCallTotal * 100) / 100;
+      nextPutTotal = Math.round(nextPutTotal * 100) / 100;
+
+      // Update each participant's sharePercentage within their own side (CALL or PUT)
+      Object.keys(nextParticipants).forEach((uid) => {
+        const entry = nextParticipants[uid];
+        const entrySide: TradeType = entry.side === "PUT" ? "PUT" : "CALL";
+        const sideDenominator = entrySide === "CALL" ? nextCallTotal : nextPutTotal;
+        nextParticipants[uid] = {
+          ...entry,
+          sharePercentage: sideDenominator > 0 ? Math.round((entry.amount / sideDenominator) * 10000) / 100 : 0
+        };
+      });
+    }
+
     const nextParticipantsCount = existingParticipant
       ? pool.participantsCount
       : pool.participantsCount + 1;
@@ -343,6 +516,14 @@ export async function joinTradePool(
     let nextStatus: TradeStatus = "WAITING";
     if (pool.isFreePool) {
       if (nextParticipantsCount >= pool.maxParticipants) {
+        nextStatus = "ACTIVE";
+      }
+    } else if (pool.isCallPutPool) {
+      // CALL/PUT battle pool locks when target cap is hit (if target > 0) or max participants reached
+      if (
+        (pool.targetAmount > 0 && nextCollected >= pool.targetAmount) ||
+        nextParticipantsCount >= pool.maxParticipants
+      ) {
         nextStatus = "ACTIVE";
       }
     } else {
@@ -366,7 +547,11 @@ export async function joinTradePool(
         balanceBefore: user.availableBalance,
         balanceAfter: nextAvailable,
         referenceId: poolId,
-        txDetails: existingParticipant
+        txDetails: pool.isCallPutPool
+          ? existingParticipant
+            ? `Top Up (+₹${actualAmount}) on ${chosenSide} Side in Pool #${poolId}`
+            : `Joined CALL/PUT Pool #${poolId} (${chosenSide} Side)`
+          : existingParticipant
           ? `Top Up Investment (+₹${actualAmount}) in Pool #${poolId}`
           : `Joined Trade Pool #${poolId}`
       };
@@ -380,12 +565,32 @@ export async function joinTradePool(
       balance: nextTotal
     });
 
-    transaction.update(poolRef, {
+    const poolUpdatePayload: Record<string, any> = {
       totalCollected: nextCollected,
       participants: nextParticipants,
       participantsCount: nextParticipantsCount,
       status: nextStatus
-    });
+    };
+
+    if (pool.isCallPutPool) {
+      poolUpdatePayload.callTotal = nextCallTotal;
+      poolUpdatePayload.putTotal = nextPutTotal;
+      poolUpdatePayload.callParticipantsCount = nextCallCount;
+      poolUpdatePayload.putParticipantsCount = nextPutCount;
+    }
+
+    let didActivateEarly = false;
+    if (nextStatus === "ACTIVE") {
+      didActivateEarly = true;
+    }
+
+    transaction.update(poolRef, poolUpdatePayload);
+    return didActivateEarly;
+  }).then((didActivateEarly) => {
+    if (didActivateEarly) {
+      // Immediately ask the server to lock & capture verified live entryPrice from TradingView/Binance feed
+      triggerServerPoolStart(poolId).catch(() => {});
+    }
   });
 }
 
@@ -622,6 +827,241 @@ export async function completeActiveTrade(
       outcome
     });
   });
+}
+
+const lastPoolServerTriggerMs = new Map<string, number>();
+
+/**
+ * Triggers server-side participant lock + live entryPrice capture for an expired/full pool.
+ * Never sends any client-side price; server resolves verified price from its live TradingView/Binance feed.
+ */
+export async function triggerServerPoolStart(poolId: string): Promise<any> {
+  if (!poolId) return null;
+  const key = `start:${poolId}`;
+  const now = Date.now();
+  if (now - (lastPoolServerTriggerMs.get(key) || 0) < 2500) {
+    return null;
+  }
+  lastPoolServerTriggerMs.set(key, now);
+
+  try {
+    const resp = await fetch("/api/pool/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ poolId })
+    });
+    return await resp.json().catch(() => null);
+  } catch (err) {
+    console.warn(`[Pool Start Trigger] ${poolId}:`, err);
+    return null;
+  }
+}
+
+/**
+ * Triggers server-side closing price capture + atomic CALL/PUT WIN/LOSS/DRAW settlement.
+ * Never sends any client-side price and server guarantees zero duplicate settlement.
+ */
+export async function triggerServerPoolSettle(poolId: string): Promise<any> {
+  if (!poolId) return null;
+  const key = `settle:${poolId}`;
+  const now = Date.now();
+  if (now - (lastPoolServerTriggerMs.get(key) || 0) < 2500) {
+    return null;
+  }
+  lastPoolServerTriggerMs.set(key, now);
+
+  try {
+    const resp = await fetch("/api/pool/settle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ poolId })
+    });
+    return await resp.json().catch(() => null);
+  } catch (err) {
+    console.warn(`[Pool Settle Trigger] ${poolId}:`, err);
+    return null;
+  }
+}
+
+/**
+ * Handles expiry of a WAITING CALL/PUT Battle Pool by delegating strictly to the server-side
+ * authoritative price-capture and lock engine (never trusts client-side prices).
+ */
+export async function lockCallPutPoolForSettlement(poolId: string): Promise<"LOCKED" | "REFUNDED" | "SKIPPED"> {
+  const res = await triggerServerPoolStart(poolId);
+  if (!res || !res.ok) return "SKIPPED";
+  if (res.action === "REFUNDED_EMPTY" || res.action === "REFUNDED_ONE_SIDED") return "REFUNDED";
+  if (res.action === "STARTED" || res.action === "ALREADY_STARTED") return "LOCKED";
+  return "SKIPPED";
+}
+
+/**
+ * Atomically settles a CALL/PUT Winner-Loser Pool:
+ * - Collects 100% of losing side investments
+ * - Deducts Admin-configured platform commission (default 5%)
+ * - Distributes remaining (default 95%) proportionally among winning side investors
+ * - Guarantees total profit distributed NEVER exceeds collected losses
+ * - Logs transparent per-user breakdown (investment, profit/loss, commission, final payout)
+ */
+export async function settleCallPutTradePool(
+  poolId: string,
+  winningSide: TradeType,
+  overrideCommissionRate?: number
+): Promise<CallPutSettlementSummary> {
+  if (winningSide !== "CALL" && winningSide !== "PUT") {
+    throw new Error("Valid winning side (CALL or PUT) is required.");
+  }
+
+  const poolRef = doc(db, "trade_pools", poolId);
+  let finalSummary!: CallPutSettlementSummary;
+
+  await runTransaction(db, async (transaction) => {
+    const poolSnap = await transaction.get(poolRef);
+    if (!poolSnap.exists()) {
+      throw new Error("Trade pool not found");
+    }
+    const pool = poolSnap.data() as TradePool;
+
+    if (!pool.isCallPutPool) {
+      throw new Error("This pool is not a CALL/PUT winner-loser battle pool.");
+    }
+
+    if (pool.status !== "ACTIVE" && pool.status !== "WAITING") {
+      throw new Error(`Only ACTIVE or WAITING pools can be settled. Pool status is ${pool.status}`);
+    }
+
+    // Resolve commission rate: explicit override -> pool commission -> global config -> default 5%
+    let effectiveCommission = overrideCommissionRate ?? pool.commissionRate;
+    if (typeof effectiveCommission !== "number" || !Number.isFinite(effectiveCommission)) {
+      const cfgSnap = await transaction.get(doc(db, "app_settings", "pool_commission_config"));
+      if (cfgSnap.exists()) {
+        const cfgData = cfgSnap.data() as Partial<PoolCommissionConfig>;
+        effectiveCommission = normalizeCommissionRate(cfgData.defaultCommissionRate);
+      } else {
+        effectiveCommission = DEFAULT_POOL_COMMISSION_RATE;
+      }
+    } else {
+      effectiveCommission = normalizeCommissionRate(effectiveCommission);
+    }
+
+    // Step 1: Execute ALL reads before any writes (Firestore Transaction Rule)
+    const participantIds = Object.keys(pool.participants || {});
+    const participantEntries = [];
+    for (const uid of participantIds) {
+      const p = pool.participants?.[uid];
+      if (!p) continue;
+      const userRef = doc(db, "users", uid);
+      const userSnap = await transaction.get(userRef);
+      participantEntries.push({ userId: uid, p, userRef, userSnap });
+    }
+
+    // Compute exact zero-overpayment pari-mutuel settlement in integer paise
+    const summary = calculateCallPutPoolSettlement(
+      pool.participants || {},
+      winningSide,
+      effectiveCommission
+    );
+
+    // Hard safety guard: total distributed profit must NEVER exceed collected losses
+    if (!summary.isNoOpponentRefund) {
+      if (summary.totalDistributedProfit > summary.distributablePool + 0.0001) {
+        throw new Error("Settlement invariant violation: distributed profit exceeds distributable pool.");
+      }
+      if (summary.totalDistributedProfit + summary.platformCommission > summary.totalLosingPool + 0.0001) {
+        throw new Error("Settlement invariant violation: total payout + commission exceeds collected losses.");
+      }
+    }
+
+    const payouts: Record<string, number> = {};
+    const settledIso = new Date().toISOString();
+
+    // Step 2: Execute ALL writes
+    for (const { userId, p, userRef, userSnap } of participantEntries) {
+      const breakdown = summary.userBreakdowns[userId];
+      if (!breakdown) continue;
+
+      payouts[userId] = breakdown.finalPayout;
+
+      if (userSnap.exists()) {
+        const user = userSnap.data() as UserProfile;
+        const userLocked = user.lockedBalance || 0;
+        const userAvail = user.availableBalance || 0;
+        const deductLocked = Math.min(userLocked, p.amount || 0);
+        const nextAvailable = Math.round((userAvail + breakdown.finalPayout) * 100) / 100;
+        const nextLocked = Math.max(0, Math.round((userLocked - deductLocked) * 100) / 100);
+        const nextTotal = Math.round((nextAvailable + nextLocked) * 100) / 100;
+
+        const walletTxId =
+          "tx_cp_settle_" + Date.now() + "_" + Math.floor(Math.random() * 10000) + "_" + userId;
+        const walletTxRef = doc(db, "wallet_transactions", walletTxId);
+
+        let txType: WalletTxType = "TRADE_LOSS";
+        let txAmount = breakdown.investment;
+        let txDetails = "";
+
+        if (summary.isNoOpponentRefund) {
+          txType = "TRADE_REFUND";
+          txAmount = breakdown.finalPayout;
+          txDetails = `CALL/PUT Pool #${poolId} (${breakdown.side}) Refunded: No opposing side • Invest ₹${breakdown.investment.toFixed(2)} -> Payout ₹${breakdown.finalPayout.toFixed(2)}`;
+        } else if (breakdown.isWinner) {
+          txType = "TRADE_PROFIT";
+          txAmount = breakdown.profitOrLoss;
+          txDetails = `CALL/PUT Pool #${poolId} (${winningSide} WON) • Invest ₹${breakdown.investment.toFixed(2)} | Gross Share ₹${breakdown.grossWinnings.toFixed(2)} | Comm (${summary.commissionRate}%) -₹${breakdown.commission.toFixed(2)} | Net +₹${breakdown.profitOrLoss.toFixed(2)} | Final Payout ₹${breakdown.finalPayout.toFixed(2)}`;
+        } else {
+          txType = "TRADE_LOSS";
+          txAmount = breakdown.investment;
+          txDetails = `CALL/PUT Pool #${poolId} (${winningSide} WON, You: ${breakdown.side}) • Loss -₹${breakdown.investment.toFixed(2)} | Final Payout ₹0.00`;
+        }
+
+        const walletTx: WalletTransaction = {
+          id: walletTxId,
+          userId,
+          userEmail: user.email || "user@example.com",
+          userName: user.name || user.email?.split("@")[0] || "Trader",
+          type: txType,
+          amount: txAmount,
+          status: "APPROVED",
+          createdAt: settledIso,
+          balanceBefore: userAvail,
+          balanceAfter: nextAvailable,
+          referenceId: poolId,
+          txDetails
+        };
+
+        transaction.set(walletTxRef, walletTx);
+        transaction.update(userRef, {
+          availableBalance: nextAvailable,
+          lockedBalance: nextLocked,
+          balance: nextTotal
+        });
+      }
+    }
+
+    const winnerRoiPct =
+      !summary.isNoOpponentRefund && summary.totalWinningPool > 0
+        ? Math.round((summary.totalDistributedProfit / summary.totalWinningPool) * 10000) / 100
+        : 0;
+
+    const outcome: TradeOutcome = {
+      profitOrLoss: summary.totalDistributedProfit,
+      isProfit: true,
+      percentageChange: winnerRoiPct,
+      payouts,
+      completedAt: settledIso,
+      winningSide,
+      callPutSettlement: summary
+    };
+
+    transaction.update(poolRef, {
+      status: "COMPLETED",
+      commissionRate: summary.commissionRate,
+      outcome
+    });
+
+    finalSummary = summary;
+  });
+
+  return finalSummary;
 }
 
 /**

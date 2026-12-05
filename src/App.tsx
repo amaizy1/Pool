@@ -18,6 +18,9 @@ import {
   initializeDatabase, 
   resetAllUsers,
   refundTradePool,
+  lockCallPutPoolForSettlement,
+  triggerServerPoolStart,
+  triggerServerPoolSettle,
   subscribeAdminPin,
   subscribeAdminAuthState,
   logoutAdminSession,
@@ -399,10 +402,10 @@ export default function App() {
       }).catch(console.warn);
     }
 
-    // 2. Trade pools: Real-time listener for both Admin and Users (instant UI updates on create/delete/edit)
+    // 2. Trade pools: Real-time listener for both Admin and Users (includes settled pools for transparent CALL/PUT payout ledger)
     const poolsQuery = isAdminActive
       ? query(collection(db, "trade_pools"), limit(100))
-      : query(collection(db, "trade_pools"), where("status", "in", ["WAITING", "ACTIVE"]), limit(50));
+      : query(collection(db, "trade_pools"), limit(60));
 
     unsubscribePools = onSnapshot(poolsQuery, (snapshot) => {
       const poolsList: TradePool[] = [];
@@ -411,17 +414,29 @@ export default function App() {
         const poolData = docSnap.data() as TradePool;
         poolsList.push(poolData);
 
-        // Auto-refund expired WAITING pools
+        // Server-authoritative lifecycle triggers:
+        // 1) Funding expired -> server locks participants, captures live entry price, starts trade (or refunds if empty/one-sided)
+        // 2) Active trade expired -> server captures verified closing price & settles CALL/PUT WIN, LOSS, or DRAW atomically
         if (
           poolData.status === "WAITING" &&
           poolData.expiresAt &&
           new Date(poolData.expiresAt).getTime() <= now
         ) {
-          refundTradePool(poolData.id).catch((err) => {
-            console.error(`Auto-refund error for pool ${poolData.id}:`, err);
+          triggerServerPoolStart(poolData.id).catch((err) => {
+            console.error(`Server pool start trigger error for ${poolData.id}:`, err);
           });
+        } else if (poolData.status === "ACTIVE") {
+          const hasEntry = typeof poolData.entryPrice === "number" && poolData.entryPrice > 0 && !!poolData.tradeExpiresAt;
+          if (!hasEntry) {
+            triggerServerPoolStart(poolData.id).catch(() => {});
+          } else if (new Date(poolData.tradeExpiresAt!).getTime() <= now) {
+            triggerServerPoolSettle(poolData.id).catch((err) => {
+              console.error(`Server pool settle trigger error for ${poolData.id}:`, err);
+            });
+          }
         }
       });
+      poolsList.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
       setPools(poolsList);
       try {
         localStorage.setItem("cached_pools", JSON.stringify(poolsList));
@@ -430,7 +445,7 @@ export default function App() {
       console.warn("Trade pools listener notice:", err);
     });
 
-    // 2b. Local interval check for auto-refunding expired WAITING pools (0 Firestore reads)
+    // 2b. Local interval check for expired WAITING (funding) and ACTIVE (trade expiry) pools (0 Firestore reads)
     const expiredCheckInterval = setInterval(() => {
       const now = Date.now();
       setPools((currentPools) => {
@@ -440,14 +455,18 @@ export default function App() {
             poolData.expiresAt &&
             new Date(poolData.expiresAt).getTime() <= now
           ) {
-            refundTradePool(poolData.id).catch((err) => {
-              console.error(`Interval auto-refund error for pool ${poolData.id}:`, err);
-            });
+            triggerServerPoolStart(poolData.id).catch(() => {});
+          } else if (
+            poolData.status === "ACTIVE" &&
+            poolData.tradeExpiresAt &&
+            new Date(poolData.tradeExpiresAt).getTime() <= now
+          ) {
+            triggerServerPoolSettle(poolData.id).catch(() => {});
           }
         });
         return currentPools;
       });
-    }, 4000);
+    }, 3000);
 
     // 3. Wallet Transactions: Filter by userId for regular users, or limit(50) for Admin
     if (selectedUserId && !isAdminActive) {
@@ -1338,7 +1357,12 @@ export default function App() {
                           pool={pool}
                           currentUser={currentUserProfile}
                           allUsers={users}
-                          onJoinSuccess={() => triggerNotification(`Successfully joined ${pool.tradeType} pool!`, "success")}
+                          onJoinSuccess={() =>
+                            triggerNotification(
+                              `Successfully joined ${pool.isCallPutPool ? "CALL/PUT Battle" : pool.tradeType} pool!`,
+                              "success"
+                            )
+                          }
                         />
                       ))}
                     </div>

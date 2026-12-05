@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { TradePool, UserProfile, Participant, maskEmail, getParticipantDisplayName } from "../types";
+import { TradePool, UserProfile, Participant, TradeType, maskEmail, getParticipantDisplayName } from "../types";
 import { 
   Users, 
   Clock, 
@@ -23,9 +23,10 @@ import {
   Sparkles,
   Lock
 } from "lucide-react";
-import { joinTradePool, refundTradePool } from "../firebaseService";
+import { joinTradePool, triggerServerPoolStart, triggerServerPoolSettle } from "../firebaseService";
 import { TradingViewChartModal } from "./TradingViewChartModal";
-import { getAssetMarketStatus } from "../services/livePriceService";
+import { getAssetMarketStatus, livePriceService, formatAssetPrice, SUPPORTED_SOLO_ASSETS } from "../services/livePriceService";
+import { estimateCallPutWinPayout, normalizeCommissionRate } from "../utils/callPutPoolMath";
 
 interface PoolCardProps {
   pool: TradePool;
@@ -44,10 +45,57 @@ export const PoolCard: React.FC<PoolCardProps> = ({
   const [isJoining, setIsJoining] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [timeLeft, setTimeLeft] = useState<number>(0);
+  const [tradeTimeLeft, setTradeTimeLeft] = useState<number>(0);
   const [isExpiring, setIsExpiring] = useState(false);
   const [riskAcknowledged, setRiskAcknowledged] = useState(false);
   const [isChartModalOpen, setIsChartModalOpen] = useState(false);
   const [isExpanded, setIsExpanded] = useState<boolean>(false);
+
+  const symbolKey = pool.tradingSymbol || "BINANCE:BTCUSDT";
+  const priceDecimals = (() => {
+    const found = SUPPORTED_SOLO_ASSETS.find(
+      (a) => a.symbol.toUpperCase() === symbolKey.toUpperCase()
+    );
+    if (found) return found.decimals;
+    const u = symbolKey.toUpperCase();
+    if (u.includes("JPY") || u.includes("XAU") || u.includes("GOLD") || u.includes("INR")) return 3;
+    if (u.includes("EUR") || u.includes("GBP") || u.includes("AUD") || u.includes("CAD") || u.includes("CHF") || u.includes("NZD")) return 5;
+    return 2;
+  })();
+
+  // Connect to the EXISTING live TradingView/Binance price feed already used by Solo Options Trading
+  const [liveMarketPrice, setLiveMarketPrice] = useState<number>(
+    () => livePriceService.getPrice(symbolKey) || 0
+  );
+
+  useEffect(() => {
+    if (pool.status !== "WAITING" && pool.status !== "ACTIVE") return;
+    livePriceService.subscribeSymbolToTradingView(symbolKey);
+    livePriceService.subscribeSymbolToDeriv(symbolKey);
+    const initial = livePriceService.getPrice(symbolKey);
+    if (initial && initial > 0) setLiveMarketPrice(initial);
+
+    const unsub = livePriceService.subscribe((prices) => {
+      const next = prices[symbolKey] ?? livePriceService.getPrice(symbolKey);
+      if (typeof next === "number" && next > 0) {
+        setLiveMarketPrice(next);
+      }
+    });
+    return () => unsub();
+  }, [symbolKey, pool.status]);
+
+  const isCallPut = !!pool.isCallPutPool;
+  const existingUserEntry = currentUser ? pool.participants?.[currentUser.id] : undefined;
+  const [selectedSide, setSelectedSide] = useState<TradeType>(
+    existingUserEntry?.side === "PUT" ? "PUT" : "CALL"
+  );
+
+  // Keep selected side locked to user's already-joined side if topping up
+  useEffect(() => {
+    if (existingUserEntry?.side === "CALL" || existingUserEntry?.side === "PUT") {
+      setSelectedSide(existingUserEntry.side);
+    }
+  }, [existingUserEntry?.side, pool.id]);
 
   // Synchronize contribution input default if admin config changes min contribution
   useEffect(() => {
@@ -55,7 +103,7 @@ export const PoolCard: React.FC<PoolCardProps> = ({
     setRiskAcknowledged(false); // Reset on pool changes
   }, [pool.minContribution, pool.id]);
 
-  // Countdown timer logic
+  // Phase 1: Funding countdown timer -> triggers server-side participant lock & live entry price capture
   useEffect(() => {
     if (pool.status !== "WAITING") {
       setTimeLeft(0);
@@ -63,10 +111,9 @@ export const PoolCard: React.FC<PoolCardProps> = ({
     }
 
     const calculateTimeLeft = () => {
-      const now = new Date().getTime();
+      const now = Date.now();
       const expiry = new Date(pool.expiresAt).getTime();
-      const diff = Math.max(0, Math.floor((expiry - now) / 1000));
-      return diff;
+      return Math.max(0, Math.floor((expiry - now) / 1000));
     };
 
     const initialDiff = calculateTimeLeft();
@@ -75,7 +122,7 @@ export const PoolCard: React.FC<PoolCardProps> = ({
     if (initialDiff === 0) {
       if (!isExpiring) {
         setIsExpiring(true);
-        handleAutoRefund();
+        handleServerFundingExpiry();
       }
       return;
     }
@@ -88,7 +135,7 @@ export const PoolCard: React.FC<PoolCardProps> = ({
         clearInterval(timer);
         if (!isExpiring) {
           setIsExpiring(true);
-          handleAutoRefund();
+          handleServerFundingExpiry();
         }
       }
     }, 1000);
@@ -96,12 +143,43 @@ export const PoolCard: React.FC<PoolCardProps> = ({
     return () => clearInterval(timer);
   }, [pool.expiresAt, pool.status, pool.id]);
 
-  const handleAutoRefund = async () => {
+  // Phase 2: Active trade expiry countdown -> triggers server-side closing price capture & settlement
+  useEffect(() => {
+    if (pool.status !== "ACTIVE" || !pool.tradeExpiresAt) {
+      setTradeTimeLeft(0);
+      return;
+    }
+
+    const calcTradeLeft = () => {
+      const now = Date.now();
+      const end = new Date(pool.tradeExpiresAt!).getTime();
+      return Math.max(0, Math.ceil((end - now) / 1000));
+    };
+
+    const initLeft = calcTradeLeft();
+    setTradeTimeLeft(initLeft);
+    if (initLeft === 0) {
+      triggerServerPoolSettle(pool.id).catch(() => {});
+      return;
+    }
+
+    const timer = setInterval(() => {
+      const rem = calcTradeLeft();
+      setTradeTimeLeft(rem);
+      if (rem === 0) {
+        clearInterval(timer);
+        triggerServerPoolSettle(pool.id).catch(() => {});
+      }
+    }, 500);
+
+    return () => clearInterval(timer);
+  }, [pool.status, pool.tradeExpiresAt, pool.id]);
+
+  const handleServerFundingExpiry = async () => {
     try {
-      console.log(`Auto-refunding expired pool: ${pool.id}`);
-      await refundTradePool(pool.id);
+      await triggerServerPoolStart(pool.id);
     } catch (err) {
-      console.error("Failed to automatically refund trade pool:", err);
+      console.error("Failed to trigger server pool lock/start:", err);
     } finally {
       setIsExpiring(false);
     }
@@ -141,7 +219,12 @@ export const PoolCard: React.FC<PoolCardProps> = ({
         }
       }
 
-      await joinTradePool(pool.id, currentUser.id, amountNum);
+      await joinTradePool(
+        pool.id,
+        currentUser.id,
+        amountNum,
+        isCallPut ? selectedSide : undefined
+      );
       setRiskAcknowledged(false); // Reset for next investment
       if (onJoinSuccess) onJoinSuccess();
     } catch (err: any) {
@@ -230,9 +313,53 @@ export const PoolCard: React.FC<PoolCardProps> = ({
   const targetAmount = pool.targetAmount;
   const progressPercent = pool.isFreePool 
     ? Math.min(100, (pool.participantsCount / pool.maxParticipants) * 100) 
-    : Math.min(100, (totalCollected / (targetAmount || 1)) * 100);
-  const remainingAmount = pool.isFreePool ? 0 : Math.max(0, targetAmount - totalCollected);
+    : targetAmount > 0
+    ? Math.min(100, (totalCollected / targetAmount) * 100)
+    : Math.min(100, (pool.participantsCount / (pool.maxParticipants || 50)) * 100);
+  const remainingAmount = pool.isFreePool
+    ? 0
+    : targetAmount > 0
+    ? Math.max(0, targetAmount - totalCollected)
+    : 1000000;
   const isUserParticipating = currentUser ? !!pool.participants[currentUser.id] : false;
+
+  // CALL / PUT Winner-Loser Pool live stats
+  const commissionRate = normalizeCommissionRate(pool.commissionRate);
+  const distributionRate = Math.round((100 - commissionRate) * 100) / 100;
+  const callTotal = isCallPut
+    ? (typeof pool.callTotal === "number"
+        ? pool.callTotal
+        : Object.values(pool.participants || {}).reduce((s, p) => s + (p.side !== "PUT" ? p.amount : 0), 0))
+    : 0;
+  const putTotal = isCallPut
+    ? (typeof pool.putTotal === "number"
+        ? pool.putTotal
+        : Object.values(pool.participants || {}).reduce((s, p) => s + (p.side === "PUT" ? p.amount : 0), 0))
+    : 0;
+  const callCount = isCallPut
+    ? (typeof pool.callParticipantsCount === "number"
+        ? pool.callParticipantsCount
+        : Object.values(pool.participants || {}).filter((p) => p.side !== "PUT").length)
+    : 0;
+  const putCount = isCallPut
+    ? (typeof pool.putParticipantsCount === "number"
+        ? pool.putParticipantsCount
+        : Object.values(pool.participants || {}).filter((p) => p.side === "PUT").length)
+    : 0;
+  const battleTotal = callTotal + putTotal;
+  const callPct = battleTotal > 0 ? (callTotal / battleTotal) * 100 : 50;
+  const putPct = battleTotal > 0 ? 100 - callPct : 50;
+
+  const liveCallPutEstimate = isCallPut
+    ? estimateCallPutWinPayout({
+        callPoolTotal: callTotal,
+        putPoolTotal: putTotal,
+        side: selectedSide,
+        stake: parseFloat(contribution) || 0,
+        commissionRate,
+        alreadyInvestedOnSide: existingUserEntry?.side === selectedSide ? existingUserEntry.amount : 0
+      })
+    : null;
 
   const formatTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
@@ -264,24 +391,53 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                 FREE POOL
               </span>
             )}
+            {isCallPut && (
+              <span className="bg-violet-600 text-white font-black text-[8.5px] px-1.5 py-0.5 rounded uppercase tracking-wider shrink-0 shadow-2xs">
+                CALL vs PUT POOL
+              </span>
+            )}
             <span className="text-xs sm:text-sm font-black text-slate-900 dark:text-slate-100 font-mono truncate">
               {pool.assetPair || "BTC / USDT"}
             </span>
-            <span className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded text-[10px] font-extrabold ${
-              pool.tradeType === "CALL"
-                ? "bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200/60"
-                : "bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 border border-rose-200/60"
-            }`}>
-              {pool.tradeType === "CALL" ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
-              {pool.tradeType}
-            </span>
+            {isCallPut ? (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-extrabold bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700">
+                <span className="text-emerald-600 dark:text-emerald-400">CALL ↗</span>
+                <span className="text-slate-400">vs</span>
+                <span className="text-rose-600 dark:text-rose-400">PUT ↘</span>
+              </span>
+            ) : (
+              <span className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded text-[10px] font-extrabold ${
+                pool.tradeType === "CALL"
+                  ? "bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200/60"
+                  : "bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 border border-rose-200/60"
+              }`}>
+                {pool.tradeType === "CALL" ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
+                {pool.tradeType}
+              </span>
+            )}
             {getRiskBadge()}
 
-            {/* BADA PROMINENT ROI BADGE IN TOP BAR */}
+            {/* BADA PROMINENT ROI / WINNER SPLIT BADGE IN TOP BAR */}
             <span className="bg-emerald-500/15 dark:bg-emerald-950/80 text-emerald-600 dark:text-emerald-400 border border-emerald-500/40 font-black text-xs sm:text-sm px-2 py-0.5 rounded-lg shrink-0 flex items-center gap-1 font-mono shadow-2xs">
               <TrendingUp className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
-              {pool.isFreePool ? `₹${pool.freeRewardAmount || 10} PRIZE` : `+${pool.expectedReturn ?? 15}% ROI`}
+              {pool.isFreePool
+                ? `₹${pool.freeRewardAmount || 10} PRIZE`
+                : isCallPut
+                ? `${distributionRate}% WINNERS • ${commissionRate}% FEE`
+                : `+${pool.expectedReturn ?? 15}% ROI`}
             </span>
+
+            {/* Selected Trade Expiry Duration & Shared Live Price Pill */}
+            <span className="bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 font-mono font-bold text-[10px] px-1.5 py-0.5 rounded shrink-0">
+              Expiry: {pool.tradeDurationSeconds === 30 ? "30s" : pool.tradeDurationSeconds === 180 ? "3m" : pool.tradeDurationSeconds === 300 ? "5m" : "1m"}
+            </span>
+
+            {liveMarketPrice > 0 && (pool.status === "WAITING" || pool.status === "ACTIVE") && (
+              <span className="bg-indigo-500/10 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-400/30 font-mono font-extrabold text-[10px] px-2 py-0.5 rounded shrink-0 flex items-center gap-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                {formatAssetPrice(liveMarketPrice, symbolKey, priceDecimals)}
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 ml-auto shrink-0">
@@ -289,82 +445,217 @@ export const PoolCard: React.FC<PoolCardProps> = ({
           </div>
         </div>
 
-        {/* Primary Figures Bar: Target Prize / PROMINENT ROI / Entry & Timer */}
-        <div className="grid grid-cols-3 gap-2 py-2.5 px-3 bg-slate-50/90 dark:bg-slate-950/80 border border-slate-200/80 dark:border-slate-800 rounded-2xl my-2.5">
-          {/* Target / Raised */}
-          <div className="flex flex-col justify-center px-1">
-            <span className="text-[9px] font-extrabold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">
-              {pool.isFreePool ? "Prize Pool" : "Target Pool"}
-            </span>
-            <span className="text-sm sm:text-base font-black text-slate-900 dark:text-slate-100 font-mono leading-tight">
-              {pool.isFreePool ? `₹${pool.freeRewardAmount || 10}` : `₹${targetAmount}`}
-            </span>
-            <span className="text-[9px] text-slate-400 dark:text-slate-500 font-bold block font-mono mt-0.5 truncate">
-              {pool.isFreePool ? "Sponsored" : `Raised ₹${totalCollected}`}
-            </span>
-          </div>
+        {/* Compact Live Execution Strip when ACTIVE (shows Entry Price, Live Price, Countdown & Leading Side) */}
+        {pool.status === "ACTIVE" && typeof pool.entryPrice === "number" && pool.entryPrice > 0 && (() => {
+          const liveP = liveMarketPrice > 0 ? liveMarketPrice : pool.entryPrice;
+          const leadingSide: "CALL" | "PUT" | "DRAW" =
+            liveP > pool.entryPrice ? "CALL" : liveP < pool.entryPrice ? "PUT" : "DRAW";
+          const mySide = isCallPut ? existingUserEntry?.side : pool.tradeType;
+          const myStatus = !isUserParticipating
+            ? null
+            : leadingSide === "DRAW"
+            ? "DRAW"
+            : mySide === leadingSide
+            ? "WINNING"
+            : "LOSING";
+          return (
+            <div className="mb-2.5 p-2.5 rounded-xl bg-slate-900 text-white border border-indigo-500/40 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+              <div className="flex items-center gap-3 flex-wrap">
+                <div>
+                  <span className="text-[9px] text-slate-400 uppercase block font-sans font-bold">Entry Price</span>
+                  <strong className="text-amber-300">{formatAssetPrice(pool.entryPrice, symbolKey, priceDecimals)}</strong>
+                </div>
+                <div>
+                  <span className="text-[9px] text-slate-400 uppercase block font-sans font-bold">Live Price</span>
+                  <strong className={liveP > pool.entryPrice ? "text-emerald-400" : liveP < pool.entryPrice ? "text-rose-400" : "text-slate-200"}>
+                    {formatAssetPrice(liveP, symbolKey, priceDecimals)}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-[9px] text-slate-400 uppercase block font-sans font-bold">Closes In</span>
+                  <strong className="text-indigo-300">
+                    {tradeTimeLeft > 0 ? formatTime(tradeTimeLeft) : "Settling..."}
+                  </strong>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 font-sans">
+                <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                  leadingSide === "CALL"
+                    ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                    : leadingSide === "PUT"
+                    ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
+                    : "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                }`}>
+                  {leadingSide === "DRAW" ? "AT ENTRY (DRAW)" : `${leadingSide} LEADING`}
+                </span>
+                {myStatus && (
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                    myStatus === "WINNING"
+                      ? "bg-emerald-600 text-white"
+                      : myStatus === "LOSING"
+                      ? "bg-rose-600 text-white"
+                      : "bg-amber-500 text-slate-950"
+                  }`}>
+                    YOU: {myStatus}
+                  </span>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
-          {/* EXPECTED ROI - BADA HIGH VISIBILITY BOX */}
-          <div className="bg-emerald-500/10 dark:bg-emerald-950/80 border-2 border-emerald-500/50 dark:border-emerald-500/70 rounded-xl py-1.5 px-2 flex flex-col items-center justify-center text-center shadow-xs">
-            <span className="text-[8.5px] font-black uppercase tracking-wider text-emerald-700 dark:text-emerald-300 flex items-center gap-0.5">
-              <TrendingUp className="h-3 w-3 text-emerald-500 shrink-0" />
-              EXPECTED ROI
-            </span>
-            <span className="text-lg sm:text-2xl font-black text-emerald-600 dark:text-emerald-400 font-mono leading-none tracking-tight my-0.5 drop-shadow-2xs">
-              {pool.isFreePool ? `₹${pool.freeRewardAmount || 10}` : `+${pool.expectedReturn ?? 15}%`}
-            </span>
-            <span className="text-[8px] font-black text-emerald-800 dark:text-emerald-300 uppercase tracking-tight">
-              {pool.isFreePool ? "CASH REWARD" : "PROFIT RETURN"}
-            </span>
-          </div>
-
-          {/* Entry & Timer */}
-          <div className="flex flex-col justify-center items-end px-1">
-            <span className="text-[9px] font-extrabold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">
-              {pool.isFreePool ? "Entry Fee" : "Min Entry"}
-            </span>
-            <span className="text-sm sm:text-base font-black text-slate-900 dark:text-slate-100 font-mono leading-tight">
-              {pool.isFreePool ? "FREE (₹0)" : `₹${pool.minContribution}`}
-            </span>
-            {pool.status === "WAITING" ? (
-              <span className="inline-flex items-center gap-0.5 text-[9px] font-extrabold font-mono text-amber-700 dark:text-amber-400 bg-amber-100/70 dark:bg-amber-950/50 px-1.5 py-0.5 rounded mt-0.5 border border-amber-200/60">
-                <Clock className="h-2.5 w-2.5 animate-spin-slow text-amber-600 shrink-0" />
-                {timeLeft > 0 ? formatTime(timeLeft) : "Expiring..."}
+        {/* Primary Figures Bar: CALL vs PUT Battle OR Standard Target / ROI / Entry */}
+        {isCallPut ? (
+          <div className="grid grid-cols-3 gap-2 py-2.5 px-3 bg-slate-50/90 dark:bg-slate-950/80 border border-slate-200/80 dark:border-slate-800 rounded-2xl my-2.5">
+            {/* CALL Side Pool */}
+            <div className="flex flex-col justify-center px-1">
+              <span className="text-[9px] font-extrabold text-emerald-600 dark:text-emerald-400 uppercase tracking-wider flex items-center gap-0.5">
+                <ArrowUpRight className="h-3 w-3" /> CALL Pool
               </span>
-            ) : (
-              <span className="text-[9px] font-mono text-slate-400 font-semibold">
-                {pool.scheduledExecutionTime || "Scheduled"}
+              <span className="text-sm sm:text-base font-black text-emerald-600 dark:text-emerald-400 font-mono leading-tight">
+                ₹{callTotal.toFixed(0)}
               </span>
-            )}
-          </div>
-        </div>
+              <span className="text-[9px] text-slate-500 dark:text-slate-400 font-bold block font-mono mt-0.5">
+                {callCount} trader{callCount !== 1 ? "s" : ""} • {callPct.toFixed(0)}%
+              </span>
+            </div>
 
-        {/* Compact Progress Bar */}
+            {/* Center Split Box */}
+            <div className="bg-violet-500/10 dark:bg-violet-950/60 border-2 border-violet-500/40 dark:border-violet-500/60 rounded-xl py-1.5 px-2 flex flex-col items-center justify-center text-center shadow-xs">
+              <span className="text-[8.5px] font-black uppercase tracking-wider text-violet-700 dark:text-violet-300">
+                WINNER POOL
+              </span>
+              <span className="text-lg sm:text-2xl font-black text-violet-600 dark:text-violet-300 font-mono leading-none tracking-tight my-0.5">
+                {distributionRate}%
+              </span>
+              <span className="text-[8px] font-black text-slate-600 dark:text-slate-400 uppercase tracking-tight">
+                {commissionRate}% FEE • MIN ₹{pool.minContribution}
+              </span>
+            </div>
+
+            {/* PUT Side Pool + Timer */}
+            <div className="flex flex-col justify-center items-end px-1">
+              <span className="text-[9px] font-extrabold text-rose-600 dark:text-rose-400 uppercase tracking-wider flex items-center gap-0.5">
+                PUT Pool <ArrowDownRight className="h-3 w-3" />
+              </span>
+              <span className="text-sm sm:text-base font-black text-rose-600 dark:text-rose-400 font-mono leading-tight">
+                ₹{putTotal.toFixed(0)}
+              </span>
+              {pool.status === "WAITING" ? (
+                <span className="inline-flex items-center gap-0.5 text-[9px] font-extrabold font-mono text-amber-700 dark:text-amber-400 bg-amber-100/70 dark:bg-amber-950/50 px-1.5 py-0.5 rounded mt-0.5 border border-amber-200/60">
+                  <Clock className="h-2.5 w-2.5 animate-spin-slow text-amber-600 shrink-0" />
+                  {timeLeft > 0 ? formatTime(timeLeft) : "Locking..."}
+                </span>
+              ) : (
+                <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400 font-bold mt-0.5">
+                  {putCount} trader{putCount !== 1 ? "s" : ""} • {putPct.toFixed(0)}%
+                </span>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-3 gap-2 py-2.5 px-3 bg-slate-50/90 dark:bg-slate-950/80 border border-slate-200/80 dark:border-slate-800 rounded-2xl my-2.5">
+            {/* Target / Raised */}
+            <div className="flex flex-col justify-center px-1">
+              <span className="text-[9px] font-extrabold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">
+                {pool.isFreePool ? "Prize Pool" : "Target Pool"}
+              </span>
+              <span className="text-sm sm:text-base font-black text-slate-900 dark:text-slate-100 font-mono leading-tight">
+                {pool.isFreePool ? `₹${pool.freeRewardAmount || 10}` : `₹${targetAmount}`}
+              </span>
+              <span className="text-[9px] text-slate-400 dark:text-slate-500 font-bold block font-mono mt-0.5 truncate">
+                {pool.isFreePool ? "Sponsored" : `Raised ₹${totalCollected}`}
+              </span>
+            </div>
+
+            {/* EXPECTED ROI - BADA HIGH VISIBILITY BOX */}
+            <div className="bg-emerald-500/10 dark:bg-emerald-950/80 border-2 border-emerald-500/50 dark:border-emerald-500/70 rounded-xl py-1.5 px-2 flex flex-col items-center justify-center text-center shadow-xs">
+              <span className="text-[8.5px] font-black uppercase tracking-wider text-emerald-700 dark:text-emerald-300 flex items-center gap-0.5">
+                <TrendingUp className="h-3 w-3 text-emerald-500 shrink-0" />
+                EXPECTED ROI
+              </span>
+              <span className="text-lg sm:text-2xl font-black text-emerald-600 dark:text-emerald-400 font-mono leading-none tracking-tight my-0.5 drop-shadow-2xs">
+                {pool.isFreePool ? `₹${pool.freeRewardAmount || 10}` : `+${pool.expectedReturn ?? 15}%`}
+              </span>
+              <span className="text-[8px] font-black text-emerald-800 dark:text-emerald-300 uppercase tracking-tight">
+                {pool.isFreePool ? "CASH REWARD" : "PROFIT RETURN"}
+              </span>
+            </div>
+
+            {/* Entry & Timer */}
+            <div className="flex flex-col justify-center items-end px-1">
+              <span className="text-[9px] font-extrabold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">
+                {pool.isFreePool ? "Entry Fee" : "Min Entry"}
+              </span>
+              <span className="text-sm sm:text-base font-black text-slate-900 dark:text-slate-100 font-mono leading-tight">
+                {pool.isFreePool ? "FREE (₹0)" : `₹${pool.minContribution}`}
+              </span>
+              {pool.status === "WAITING" ? (
+                <span className="inline-flex items-center gap-0.5 text-[9px] font-extrabold font-mono text-amber-700 dark:text-amber-400 bg-amber-100/70 dark:bg-amber-950/50 px-1.5 py-0.5 rounded mt-0.5 border border-amber-200/60">
+                  <Clock className="h-2.5 w-2.5 animate-spin-slow text-amber-600 shrink-0" />
+                  {timeLeft > 0 ? formatTime(timeLeft) : "Expiring..."}
+                </span>
+              ) : (
+                <span className="text-[9px] font-mono text-slate-400 font-semibold">
+                  {pool.scheduledExecutionTime || "Scheduled"}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Compact Progress Bar (Tug-of-war for CALL/PUT, single fill for Standard) */}
         <div className="mt-2.5">
-          <div className="w-full h-2.5 bg-slate-100 dark:bg-slate-950 rounded-full overflow-hidden relative border border-slate-200/50 dark:border-slate-800">
-            <div
-              className={`h-full rounded-full transition-all duration-500 ease-out ${
-                pool.status === "ACTIVE"
-                  ? "bg-indigo-600 dark:bg-indigo-500"
-                  : pool.status === "COMPLETED"
-                  ? "bg-emerald-500 dark:bg-emerald-400"
-                  : pool.status === "REFUNDED"
-                  ? "bg-slate-300 dark:bg-slate-700"
-                  : "bg-amber-500 dark:bg-amber-400"
-              }`}
-              style={{ width: `${progressPercent}%` }}
-            />
-          </div>
+          {isCallPut ? (
+            <>
+              <div className="w-full h-2.5 bg-slate-100 dark:bg-slate-950 rounded-full overflow-hidden flex border border-slate-200/50 dark:border-slate-800">
+                <div
+                  className="h-full bg-emerald-500 transition-all duration-500 ease-out"
+                  style={{ width: `${callPct}%` }}
+                />
+                <div
+                  className="h-full bg-rose-500 transition-all duration-500 ease-out"
+                  style={{ width: `${putPct}%` }}
+                />
+              </div>
+              <div className="flex justify-between items-center text-[10px] text-slate-500 dark:text-slate-400 mt-1 font-medium">
+                <span className="flex items-center gap-1 font-mono">
+                  <Users className="h-3 w-3 text-slate-400 shrink-0" />
+                  <strong className="text-slate-800 dark:text-slate-200 font-bold">{pool.participantsCount}</strong> / {pool.maxParticipants} traders • Total ₹{battleTotal.toFixed(0)}
+                </span>
+                <span className="font-mono font-extrabold text-violet-600 dark:text-violet-400">
+                  CALL {callPct.toFixed(0)}% / PUT {putPct.toFixed(0)}%
+                </span>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="w-full h-2.5 bg-slate-100 dark:bg-slate-950 rounded-full overflow-hidden relative border border-slate-200/50 dark:border-slate-800">
+                <div
+                  className={`h-full rounded-full transition-all duration-500 ease-out ${
+                    pool.status === "ACTIVE"
+                      ? "bg-indigo-600 dark:bg-indigo-500"
+                      : pool.status === "COMPLETED"
+                      ? "bg-emerald-500 dark:bg-emerald-400"
+                      : pool.status === "REFUNDED"
+                      ? "bg-slate-300 dark:bg-slate-700"
+                      : "bg-amber-500 dark:bg-amber-400"
+                  }`}
+                  style={{ width: `${progressPercent}%` }}
+                />
+              </div>
 
-          <div className="flex justify-between items-center text-[10px] text-slate-500 dark:text-slate-400 mt-1 font-medium">
-            <span className="flex items-center gap-1 font-mono">
-              <Users className="h-3 w-3 text-slate-400 shrink-0" />
-              <strong className="text-slate-800 dark:text-slate-200 font-bold">{pool.participantsCount}</strong> / {pool.maxParticipants} slots
-            </span>
-            <span className="font-mono text-indigo-600 dark:text-indigo-400 font-extrabold">
-              {progressPercent.toFixed(0)}% Filled
-            </span>
-          </div>
+              <div className="flex justify-between items-center text-[10px] text-slate-500 dark:text-slate-400 mt-1 font-medium">
+                <span className="flex items-center gap-1 font-mono">
+                  <Users className="h-3 w-3 text-slate-400 shrink-0" />
+                  <strong className="text-slate-800 dark:text-slate-200 font-bold">{pool.participantsCount}</strong> / {pool.maxParticipants} slots
+                </span>
+                <span className="font-mono text-indigo-600 dark:text-indigo-400 font-extrabold">
+                  {progressPercent.toFixed(0)}% Filled
+                </span>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Dropdown Action & Chevron Bar */}
@@ -439,11 +730,17 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                   <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                   <div>
                     <h4 className="text-xs font-bold text-emerald-800 dark:text-emerald-300">
-                      {pool.isFreePool ? "You Joined the Free Pool!" : "Your Investment is Active in Pool!"}
+                      {pool.isFreePool
+                        ? "You Joined the Free Pool!"
+                        : isCallPut
+                        ? `Your ${existingUserEntry?.side || "CALL"} Position is Active!`
+                        : "Your Investment is Active in Pool!"}
                     </h4>
                     <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-0.5 leading-relaxed font-medium">
                       {pool.isFreePool ? (
                         <>You successfully registered for this <strong>FREE trade pool</strong>. No entry fee was deducted. On win, you will receive a cash bonus of <strong className="font-mono text-indigo-600 dark:text-indigo-400">₹{pool.freeRewardAmount || 10}</strong> directly in your wallet.</>
+                      ) : isCallPut ? (
+                        <>You staked <strong className="font-mono text-emerald-700 dark:text-emerald-300">₹{existingUserEntry?.amount || 0}</strong> on the <strong className="uppercase">{existingUserEntry?.side || "CALL"}</strong> side ({(existingUserEntry?.sharePercentage || 0).toFixed(1)}% of {existingUserEntry?.side || "CALL"} pool). If {existingUserEntry?.side || "CALL"} wins, {distributionRate}% of losing side stakes are split proportionally ({commissionRate}% platform commission).</>
                       ) : (
                         <>You currently have <strong className="font-mono text-emerald-700 dark:text-emerald-300">₹{pool.participants[currentUser?.id || ""].amount}</strong> invested ({(pool.participants[currentUser?.id || ""].sharePercentage).toFixed(1)}% pool share). You can add more funds below to increase your investment share in this pool.</>
                       )}
@@ -458,12 +755,84 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                   <div className="flex justify-between items-center">
                     <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1">
                       <Coins className="h-3.5 w-3.5 text-indigo-500" />
-                      {isUserParticipating ? "Add More Funds / Increase Share" : (pool.isFreePool ? "Join Sponsor Promo Pool" : "Secure Your Fractional Share")}
+                      {isCallPut
+                        ? (isUserParticipating ? `Top Up ${selectedSide} Position` : "Pick Side (CALL / PUT) & Invest")
+                        : isUserParticipating
+                        ? "Add More Funds / Increase Share"
+                        : pool.isFreePool
+                        ? "Join Sponsor Promo Pool"
+                        : "Secure Your Fractional Share"}
                     </label>
                     <span className="text-[10px] text-slate-400 dark:text-slate-500 font-semibold font-mono">
-                      {pool.isFreePool ? "Entry: Free (₹0)" : `Remaining Target: ₹${remainingAmount}`}
+                      {pool.isFreePool
+                        ? "Entry: Free (₹0)"
+                        : isCallPut && targetAmount <= 0
+                        ? `Min Entry: ₹${pool.minContribution}`
+                        : `Remaining Cap: ₹${remainingAmount}`}
                     </span>
                   </div>
+
+                  {/* CALL / PUT Side Selector for Winner-Loser Pool */}
+                  {isCallPut && (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={!!existingUserEntry?.side && existingUserEntry.side !== "CALL"}
+                          onClick={() => setSelectedSide("CALL")}
+                          className={`p-3 rounded-xl border-2 text-left transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                            selectedSide === "CALL"
+                              ? "border-emerald-500 bg-emerald-50 dark:bg-emerald-950/50 shadow-xs"
+                              : "border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/50 hover:border-emerald-400/60"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-black text-emerald-700 dark:text-emerald-400 flex items-center gap-1">
+                              <ArrowUpRight className="h-4 w-4" /> CALL (UP)
+                            </span>
+                            {selectedSide === "CALL" && (
+                              <span className="text-[9px] font-black uppercase bg-emerald-600 text-white px-1.5 py-0.5 rounded">
+                                Selected
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 font-mono text-xs font-extrabold text-slate-800 dark:text-slate-100">
+                            ₹{callTotal.toFixed(0)} <span className="text-[10px] font-semibold text-slate-500">({callCount} users)</span>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={!!existingUserEntry?.side && existingUserEntry.side !== "PUT"}
+                          onClick={() => setSelectedSide("PUT")}
+                          className={`p-3 rounded-xl border-2 text-left transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                            selectedSide === "PUT"
+                              ? "border-rose-500 bg-rose-50 dark:bg-rose-950/50 shadow-xs"
+                              : "border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/50 hover:border-rose-400/60"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-black text-rose-700 dark:text-rose-400 flex items-center gap-1">
+                              <ArrowDownRight className="h-4 w-4" /> PUT (DOWN)
+                            </span>
+                            {selectedSide === "PUT" && (
+                              <span className="text-[9px] font-black uppercase bg-rose-600 text-white px-1.5 py-0.5 rounded">
+                                Selected
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 font-mono text-xs font-extrabold text-slate-800 dark:text-slate-100">
+                            ₹{putTotal.toFixed(0)} <span className="text-[10px] font-semibold text-slate-500">({putCount} users)</span>
+                          </div>
+                        </button>
+                      </div>
+                      {existingUserEntry?.side && (
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">
+                          Your position in this pool is locked to <strong>{existingUserEntry.side}</strong>. Top-ups add to your {existingUserEntry.side} stake.
+                        </p>
+                      )}
+                    </div>
+                  )}
 
                   {/* DYNAMIC RISK LEVEL ALERT BOX */}
                   {(() => {
@@ -557,7 +926,41 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                   })()}
 
                   {/* Live Expected ROI & Profit Calculation Banner */}
-                  {!pool.isFreePool && (
+                  {!pool.isFreePool && isCallPut && liveCallPutEstimate ? (
+                    <div className="bg-violet-50/70 dark:bg-violet-950/30 border border-violet-300/60 dark:border-violet-800/60 rounded-xl p-3 space-y-2 shadow-2xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-black uppercase tracking-wider text-violet-800 dark:text-violet-300">
+                          Transparent Payout Preview (If {selectedSide} Wins)
+                        </span>
+                        <span className="text-[10px] font-mono font-bold text-slate-600 dark:text-slate-400">
+                          {distributionRate}% Winners • {commissionRate}% Fee
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+                        <div className="bg-white dark:bg-slate-900/90 rounded-lg p-2 border border-slate-200/70 dark:border-slate-800">
+                          <span className="text-[9px] text-slate-400 block font-sans font-bold uppercase">Your {selectedSide} Share</span>
+                          <strong className="text-slate-900 dark:text-slate-100">{liveCallPutEstimate.sharePct.toFixed(1)}%</strong>
+                        </div>
+                        <div className="bg-white dark:bg-slate-900/90 rounded-lg p-2 border border-slate-200/70 dark:border-slate-800">
+                          <span className="text-[9px] text-slate-400 block font-sans font-bold uppercase">Est. Profit</span>
+                          <strong className="text-emerald-600 dark:text-emerald-400">+₹{liveCallPutEstimate.netProfit.toFixed(2)}</strong>
+                        </div>
+                        <div className="bg-white dark:bg-slate-900/90 rounded-lg p-2 border border-slate-200/70 dark:border-slate-800">
+                          <span className="text-[9px] text-slate-400 block font-sans font-bold uppercase">Comm ({commissionRate}%)</span>
+                          <strong className="text-amber-600 dark:text-amber-400">-₹{liveCallPutEstimate.commission.toFixed(2)}</strong>
+                        </div>
+                        <div className="bg-white dark:bg-slate-900/90 rounded-lg p-2 border border-slate-200/70 dark:border-slate-800">
+                          <span className="text-[9px] text-slate-400 block font-sans font-bold uppercase">Final Payout</span>
+                          <strong className="text-indigo-600 dark:text-indigo-400">₹{liveCallPutEstimate.finalPayout.toFixed(2)}</strong>
+                        </div>
+                      </div>
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
+                        {liveCallPutEstimate.opposingPoolTotal > 0
+                          ? `Based on current opposing pool of ₹${liveCallPutEstimate.opposingPoolTotal.toFixed(2)}. Winning side receives ${distributionRate}% of losing side stakes proportionally; total distribution never exceeds collected losses.`
+                          : `Opposing side currently has ₹0. Final profit grows as traders join the ${selectedSide === "CALL" ? "PUT" : "CALL"} side (100% refunded if no opponent joins).`}
+                      </p>
+                    </div>
+                  ) : !pool.isFreePool && (
                     <div className="bg-emerald-500/10 dark:bg-emerald-950/40 border border-emerald-500/30 dark:border-emerald-500/40 rounded-xl p-3 flex items-center justify-between gap-2 shadow-2xs">
                       <div className="flex items-center gap-2">
                         <div className="p-1.5 bg-emerald-500 text-white rounded-lg shadow-2xs shrink-0">
@@ -653,6 +1056,10 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                         "Acknowledge Risk first"
                       ) : pool.isFreePool ? (
                         "Join FREE Pool"
+                      ) : isCallPut ? (
+                        isUserParticipating
+                          ? `Add ₹${contribution} to ${selectedSide}`
+                          : `Join ${selectedSide} Pool (₹${contribution})`
                       ) : isUserParticipating ? (
                         `Add More Funds (+₹${contribution})`
                       ) : (
@@ -722,59 +1129,252 @@ export const PoolCard: React.FC<PoolCardProps> = ({
               )}
             </div>
           )}          {pool.status === "ACTIVE" && (
-            <div className="bg-indigo-50/20 dark:bg-indigo-950/10 border border-indigo-100/60 dark:border-indigo-900/40 rounded-xl py-5 px-4 flex flex-col gap-3 items-center text-center">
-              <div className="p-3 bg-indigo-100/60 dark:bg-indigo-950/60 rounded-full">
-                <TrendingUp className="h-6 w-6 text-indigo-600 dark:text-indigo-400 animate-bounce" />
+            <div className="bg-indigo-50/40 dark:bg-indigo-950/20 border border-indigo-200/70 dark:border-indigo-900/50 rounded-xl py-4 px-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 animate-ping" />
+                  <h4 className="text-xs sm:text-sm font-black text-slate-900 dark:text-slate-100">
+                    Live Pool Trade Running Simultaneously
+                  </h4>
+                </div>
+                <span className="px-2.5 py-0.5 rounded-full bg-indigo-600 text-white font-mono text-xs font-black">
+                  {tradeTimeLeft > 0 ? `Closes in ${formatTime(tradeTimeLeft)}` : "Capturing Verified Close..."}
+                </span>
               </div>
-              <div>
-                <h4 className="text-sm font-bold text-slate-800 dark:text-slate-200 font-display">
-                  Trade Currently Executing In Real Time
-                </h4>
-                <p className="text-xs text-slate-600 dark:text-slate-400 max-w-sm mt-1 leading-relaxed">
-                  The full ₹{pool.targetAmount} funding target was collected. The active trade is in progress on the live market. Use the Admin panel below to settle this trade with profit or loss.
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
+                  <span className="text-[9px] font-sans font-bold uppercase text-slate-400 block">Locked Entry Price</span>
+                  <strong className="text-sm text-amber-600 dark:text-amber-400">
+                    {typeof pool.entryPrice === "number" && pool.entryPrice > 0
+                      ? formatAssetPrice(pool.entryPrice, symbolKey, priceDecimals)
+                      : "Locking..."}
+                  </strong>
+                </div>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
+                  <span className="text-[9px] font-sans font-bold uppercase text-slate-400 block">Live Market Price</span>
+                  <strong className={`text-sm ${
+                    typeof pool.entryPrice === "number" && liveMarketPrice > pool.entryPrice
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : typeof pool.entryPrice === "number" && liveMarketPrice < pool.entryPrice
+                      ? "text-rose-600 dark:text-rose-400"
+                      : "text-slate-800 dark:text-slate-100"
+                  }`}>
+                    {liveMarketPrice > 0 ? formatAssetPrice(liveMarketPrice, symbolKey, priceDecimals) : "Streaming..."}
+                  </strong>
+                </div>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
+                  <span className="text-[9px] font-sans font-bold uppercase text-slate-400 block">Selected Expiry</span>
+                  <strong className="text-sm text-indigo-600 dark:text-indigo-400">
+                    {pool.tradeDurationSeconds === 30 ? "30s" : pool.tradeDurationSeconds === 180 ? "3m" : pool.tradeDurationSeconds === 300 ? "5m" : "1m"}
+                  </strong>
+                </div>
+                <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
+                  <span className="text-[9px] font-sans font-bold uppercase text-slate-400 block">Started At</span>
+                  <strong className="text-xs text-slate-700 dark:text-slate-300">
+                    {pool.tradeStartedAt
+                      ? new Date(pool.tradeStartedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+                      : "Starting..."}
+                  </strong>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between flex-wrap gap-2 pt-1">
+                <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  All participants are locked at the same server-verified entry price. Settlement runs automatically on the server at expiry.
                 </p>
+                <button
+                  type="button"
+                  onClick={() => setIsChartModalOpen(true)}
+                  className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <BarChart2 className="h-3.5 w-3.5" />
+                  Watch Live on Shared Chart
+                </button>
               </div>
             </div>
           )}
 
           {pool.status === "COMPLETED" && pool.outcome && (
-            <div className={`rounded-xl py-5 px-4 border flex flex-col gap-4 ${
-              pool.outcome.isProfit 
-                ? "bg-emerald-50/10 dark:bg-emerald-950/10 border-emerald-100/60 dark:border-emerald-900/60" 
-                : "bg-rose-50/10 dark:bg-rose-950/10 border-rose-100/60 dark:border-rose-900/60"
-            }`}>
-              <div className="flex justify-between items-center">
-                <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-500">
-                  Trade Outcome Result
-                </div>
-                <span className={`flex items-center gap-1 text-xs font-bold font-mono px-2.5 py-0.5 rounded-full ${
-                  pool.outcome.isProfit 
-                    ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-400" 
-                    : "bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-400"
-                }`}>
-                  {pool.outcome.isProfit ? <ArrowUpRight className="h-3.5 w-3.5" /> : <ArrowDownRight className="h-3.5 w-3.5" />}
-                  {pool.outcome.isProfit ? "+" : ""}{pool.outcome.percentageChange.toFixed(1)}%
-                </span>
-              </div>
+            isCallPut && pool.outcome.callPutSettlement ? (
+              <div className="rounded-xl py-4 px-4 border border-violet-300/60 dark:border-violet-800/70 bg-violet-50/40 dark:bg-violet-950/20 flex flex-col gap-3">
+                {/* Personal Instant Win / Loss / Draw Banner for Logged-In Participant */}
+                {currentUser && pool.outcome.callPutSettlement.userBreakdowns?.[currentUser.id] && (() => {
+                  const mine = pool.outcome.callPutSettlement.userBreakdowns[currentUser.id];
+                  const isDraw = !!pool.outcome.callPutSettlement.isDraw || pool.outcome.callPutSettlement.winningSide === "DRAW";
+                  return (
+                    <div className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                      isDraw || pool.outcome.callPutSettlement.isNoOpponentRefund
+                        ? "bg-amber-50 dark:bg-amber-950/40 border-amber-300/70 dark:border-amber-800 text-amber-900 dark:text-amber-200"
+                        : mine.isWinner
+                        ? "bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300/80 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200"
+                        : "bg-rose-50 dark:bg-rose-950/50 border-rose-300/80 dark:border-rose-800 text-rose-900 dark:text-rose-200"
+                    }`}>
+                      <div className="text-xs font-black">
+                        {isDraw
+                          ? `DRAW (${mine.side}) — 100% Principal Refunded`
+                          : pool.outcome.callPutSettlement.isNoOpponentRefund
+                          ? `SINGLE-SIDE REFUND (${mine.side}) — ₹0 Fee`
+                          : mine.isWinner
+                          ? `YOU WON (${mine.side}) • Profit +₹${mine.profitOrLoss.toFixed(2)}`
+                          : `YOU LOST (${mine.side}) • -₹${mine.investment.toFixed(2)}`}
+                      </div>
+                      <div className="text-xs font-mono font-black">
+                        Final Payout: ₹{mine.finalPayout.toFixed(2)}
+                      </div>
+                    </div>
+                  );
+                })()}
 
-              <div className="flex items-baseline justify-between">
-                <div>
-                  <span className="text-[10px] text-slate-400 dark:text-slate-500 font-semibold block uppercase">Total Profit/Loss Distributed</span>
-                  <span className={`text-2xl font-black font-mono ${
-                    pool.outcome.isProfit ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                      CALL/PUT Pool Settlement
+                    </span>
+                    <span className={`inline-flex items-center gap-1 text-xs font-black font-mono px-2.5 py-0.5 rounded-full ${
+                      pool.outcome.callPutSettlement.isDraw || pool.outcome.callPutSettlement.winningSide === "DRAW"
+                        ? "bg-amber-500 text-slate-950"
+                        : pool.outcome.callPutSettlement.isNoOpponentRefund
+                        ? "bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300"
+                        : pool.outcome.callPutSettlement.winningSide === "CALL"
+                        ? "bg-emerald-600 text-white"
+                        : "bg-rose-600 text-white"
+                    }`}>
+                      {pool.outcome.callPutSettlement.isDraw || pool.outcome.callPutSettlement.winningSide === "DRAW"
+                        ? "DRAW (100% REFUND)"
+                        : pool.outcome.callPutSettlement.isNoOpponentRefund
+                        ? "REFUNDED (NO OPPONENT)"
+                        : `${pool.outcome.callPutSettlement.winningSide} WON`}
+                    </span>
+                  </div>
+                  <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400 font-bold bg-emerald-100/70 dark:bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-300/60 dark:border-emerald-800/60">
+                    ✓ Distributed ₹{pool.outcome.callPutSettlement.totalDistributedProfit.toFixed(2)} ≤ Collected ₹{pool.outcome.callPutSettlement.totalLosingPool.toFixed(2)}
+                  </span>
+                </div>
+
+                {/* Server-Verified Entry & Closing Prices */}
+                {typeof (pool.entryPrice ?? pool.outcome.entryPrice) === "number" && typeof (pool.exitPrice ?? pool.outcome.exitPrice) === "number" && (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 p-2.5 bg-white dark:bg-slate-900 rounded-xl border border-slate-200/80 dark:border-slate-800 text-[11px] font-mono">
+                    <div>
+                      <span className="text-[9px] font-sans font-bold uppercase text-slate-400 block">Verified Entry Price</span>
+                      <strong className="text-slate-900 dark:text-slate-100">
+                        {formatAssetPrice((pool.entryPrice ?? pool.outcome.entryPrice)!, symbolKey, priceDecimals)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-[9px] font-sans font-bold uppercase text-slate-400 block">Verified Closing Price</span>
+                      <strong className="text-slate-900 dark:text-slate-100">
+                        {formatAssetPrice((pool.exitPrice ?? pool.outcome.exitPrice)!, symbolKey, priceDecimals)}
+                      </strong>
+                    </div>
+                    <div className="col-span-2 sm:col-span-1">
+                      <span className="text-[9px] font-sans font-bold uppercase text-slate-400 block">Price Movement</span>
+                      {(() => {
+                        const ep = (pool.entryPrice ?? pool.outcome.entryPrice)!;
+                        const xp = (pool.exitPrice ?? pool.outcome.exitPrice)!;
+                        const diff = xp - ep;
+                        return (
+                          <strong className={diff > 0 ? "text-emerald-600 dark:text-emerald-400" : diff < 0 ? "text-rose-600 dark:text-rose-400" : "text-amber-600 dark:text-amber-400"}>
+                            {diff > 0 ? "+" : ""}{diff.toFixed(priceDecimals)}
+                          </strong>
+                        );
+                      })()}
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
+                    <span className="text-[9px] font-sans font-bold uppercase text-slate-400 block">Collected Losses</span>
+                    <strong className="text-sm text-rose-600 dark:text-rose-400">
+                      ₹{pool.outcome.callPutSettlement.totalLosingPool.toFixed(2)}
+                    </strong>
+                  </div>
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
+                    <span className="text-[9px] font-sans font-bold uppercase text-slate-400 block">
+                      Platform Comm ({pool.outcome.callPutSettlement.commissionRate}%)
+                    </span>
+                    <strong className="text-sm text-amber-600 dark:text-amber-400">
+                      ₹{pool.outcome.callPutSettlement.platformCommission.toFixed(2)}
+                    </strong>
+                  </div>
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
+                    <span className="text-[9px] font-sans font-bold uppercase text-slate-400 block">
+                      Winner Pool ({pool.outcome.callPutSettlement.distributionRate}%)
+                    </span>
+                    <strong className="text-sm text-emerald-600 dark:text-emerald-400">
+                      +₹{pool.outcome.callPutSettlement.totalDistributedProfit.toFixed(2)}
+                    </strong>
+                  </div>
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
+                    <span className="text-[9px] font-sans font-bold uppercase text-slate-400 block">Settled On</span>
+                    <strong className="text-xs text-slate-700 dark:text-slate-300">
+                      {new Date(pool.outcome.completedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                    </strong>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className={`rounded-xl py-5 px-4 border flex flex-col gap-4 ${
+                pool.outcome.isDraw
+                  ? "bg-amber-50/15 dark:bg-amber-950/15 border-amber-200/70 dark:border-amber-900/60"
+                  : pool.outcome.isProfit
+                  ? "bg-emerald-50/10 dark:bg-emerald-950/10 border-emerald-100/60 dark:border-emerald-900/60"
+                  : "bg-rose-50/10 dark:bg-rose-950/10 border-rose-100/60 dark:border-rose-900/60"
+              }`}>
+                <div className="flex justify-between items-center">
+                  <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-500">
+                    Trade Outcome Result
+                  </div>
+                  <span className={`flex items-center gap-1 text-xs font-bold font-mono px-2.5 py-0.5 rounded-full ${
+                    pool.outcome.isDraw
+                      ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                      : pool.outcome.isProfit
+                      ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-400"
+                      : "bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-400"
                   }`}>
-                    {pool.outcome.isProfit ? "+₹" : "-₹"}{Math.abs(pool.outcome.profitOrLoss).toFixed(2)}
+                    {pool.outcome.isDraw ? (
+                      "DRAW (REFUNDED)"
+                    ) : (
+                      <>
+                        {pool.outcome.isProfit ? <ArrowUpRight className="h-3.5 w-3.5" /> : <ArrowDownRight className="h-3.5 w-3.5" />}
+                        {pool.outcome.isProfit ? "+" : ""}{pool.outcome.percentageChange.toFixed(1)}%
+                      </>
+                    )}
                   </span>
                 </div>
 
-                <div className="text-right">
-                  <span className="text-[10px] text-slate-400 dark:text-slate-500 font-semibold block">SETTLED ON</span>
-                  <span className="text-xs font-medium font-mono text-slate-500 dark:text-slate-400">
-                    {new Date(pool.outcome.completedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                  </span>
+                {typeof (pool.entryPrice ?? pool.outcome.entryPrice) === "number" && typeof (pool.exitPrice ?? pool.outcome.exitPrice) === "number" && (
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono bg-white dark:bg-slate-900 px-3 py-2 rounded-lg border border-slate-200/70 dark:border-slate-800">
+                    <span>Entry: <strong>{formatAssetPrice((pool.entryPrice ?? pool.outcome.entryPrice)!, symbolKey, priceDecimals)}</strong></span>
+                    <span>→</span>
+                    <span>Close: <strong>{formatAssetPrice((pool.exitPrice ?? pool.outcome.exitPrice)!, symbolKey, priceDecimals)}</strong></span>
+                  </div>
+                )}
+
+                <div className="flex items-baseline justify-between">
+                  <div>
+                    <span className="text-[10px] text-slate-400 dark:text-slate-500 font-semibold block uppercase">Total Profit/Loss Distributed</span>
+                    <span className={`text-2xl font-black font-mono ${
+                      pool.outcome.isDraw
+                        ? "text-amber-600 dark:text-amber-400"
+                        : pool.outcome.isProfit
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : "text-rose-600 dark:text-rose-400"
+                    }`}>
+                      {pool.outcome.isDraw ? "₹0.00 (Draw)" : `${pool.outcome.isProfit ? "+₹" : "-₹"}${Math.abs(pool.outcome.profitOrLoss).toFixed(2)}`}
+                    </span>
+                  </div>
+
+                  <div className="text-right">
+                    <span className="text-[10px] text-slate-400 dark:text-slate-500 font-semibold block">SETTLED ON</span>
+                    <span className="text-xs font-medium font-mono text-slate-500 dark:text-slate-400">
+                      {new Date(pool.outcome.completedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                    </span>
+                  </div>
                 </div>
               </div>
-            </div>
+            )
           )}
 
           {pool.status === "REFUNDED" && (
@@ -789,18 +1389,24 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 max-w-sm mt-0.5 leading-relaxed">
                   {pool.canceledByAdmin 
                     ? "This trade pool was cancelled by an Administrator. All contributions have been fully returned back to user wallets."
+                    : isCallPut
+                    ? "The CALL/PUT pool did not receive participants on both sides before timer expiry. All contributions have been fully refunded back to user wallets."
                     : "The trade pool did not raise ₹" + pool.targetAmount + " before the countdown timer expired. All contributions have been fully refunded back to user wallets automatically."}
                 </p>
               </div>
             </div>
           )}
 
-          {/* Participant List */}
+          {/* Participant List / Transparent Settlement Breakdown */}
           <div className="border-t border-slate-200/60 dark:border-slate-800 pt-4">
             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2.5 flex items-center justify-between">
-              <span>Pool Contributors ({pool.participantsCount})</span>
+              <span>
+                {isCallPut && pool.status === "COMPLETED"
+                  ? `Transparent Payout Ledger (${pool.participantsCount})`
+                  : `Pool Contributors (${pool.participantsCount})`}
+              </span>
               <span className="font-mono text-[10px] text-indigo-500 dark:text-indigo-400 font-semibold">
-                Minimum Entry: ₹{pool.minContribution}
+                {isCallPut ? `Fee: ${commissionRate}% • Min: ₹${pool.minContribution}` : `Minimum Entry: ₹${pool.minContribution}`}
               </span>
             </h4>
 
@@ -808,14 +1414,76 @@ export const PoolCard: React.FC<PoolCardProps> = ({
               <p className="text-xs text-slate-400 dark:text-slate-500 italic text-center py-4 bg-white dark:bg-slate-900 rounded-xl border border-dashed border-slate-200 dark:border-slate-800">
                 No contributions yet. Be the first to secure a share!
               </p>
+            ) : isCallPut && pool.status === "COMPLETED" && pool.outcome?.callPutSettlement ? (
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200/80 dark:border-slate-800 overflow-x-auto shadow-2xs">
+                <table className="w-full text-left text-[11px] min-w-[520px]">
+                  <thead>
+                    <tr className="bg-slate-50 dark:bg-slate-950 text-slate-500 dark:text-slate-400 font-bold border-b border-slate-200/60 dark:border-slate-800 whitespace-nowrap">
+                      <th className="px-3 py-2.5">Trader</th>
+                      <th className="px-2 py-2.5 text-center">Side</th>
+                      <th className="px-2.5 py-2.5 text-right">Investment</th>
+                      <th className="px-2.5 py-2.5 text-right">Loss / Profit</th>
+                      <th className="px-2.5 py-2.5 text-right">Commission</th>
+                      <th className="px-3 py-2.5 text-right text-indigo-600 dark:text-indigo-400">Final Payout</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100/60 dark:divide-slate-800/40 font-mono text-slate-700 dark:text-slate-300">
+                    {Object.values(pool.outcome.callPutSettlement.userBreakdowns).map((row) => {
+                      const pObj = pool.participants[row.userId];
+                      const isSelf = currentUser && row.userId === currentUser.id;
+                      const displayName = pObj ? getParticipantDisplayName(pObj, currentUser, allUsers) : row.userName;
+                      return (
+                        <tr key={row.userId} className={isSelf ? "bg-indigo-50/40 dark:bg-indigo-950/25 font-bold" : ""}>
+                          <td className="px-3 py-2.5 font-sans">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate max-w-[110px] font-semibold text-slate-900 dark:text-slate-100">{displayName}</span>
+                              {isSelf && <span className="text-[9px] bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-400 px-1.5 py-0.5 rounded uppercase font-extrabold">You</span>}
+                            </div>
+                          </td>
+                          <td className="px-2 py-2.5 text-center font-sans">
+                            <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold ${
+                              row.side === "CALL"
+                                ? "bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300"
+                                : "bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300"
+                            }`}>
+                              {row.side}
+                            </span>
+                          </td>
+                          <td className="px-2.5 py-2.5 text-right">₹{row.investment.toFixed(2)}</td>
+                          <td className={`px-2.5 py-2.5 text-right font-bold ${
+                            row.profitOrLoss > 0
+                              ? "text-emerald-600 dark:text-emerald-400"
+                              : row.profitOrLoss < 0
+                              ? "text-rose-600 dark:text-rose-400"
+                              : "text-slate-500"
+                          }`}>
+                            {row.profitOrLoss > 0
+                              ? `+₹${row.profitOrLoss.toFixed(2)}`
+                              : row.profitOrLoss < 0
+                              ? `-₹${Math.abs(row.profitOrLoss).toFixed(2)}`
+                              : "₹0.00"}
+                          </td>
+                          <td className="px-2.5 py-2.5 text-right text-amber-600 dark:text-amber-400">
+                            {row.commission > 0 ? `-₹${row.commission.toFixed(2)}` : "₹0.00"}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-extrabold text-slate-900 dark:text-slate-100">
+                            ₹{row.finalPayout.toFixed(2)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             ) : (
               <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200/80 dark:border-slate-800 overflow-hidden shadow-2xs">
                 <table className="w-full text-left text-xs">
                   <thead>
                     <tr className="bg-slate-50 dark:bg-slate-950 text-slate-500 dark:text-slate-400 font-bold border-b border-slate-200/60 dark:border-slate-800">
                       <th className="px-3 py-2.5">Contributor</th>
+                      {isCallPut && <th className="px-2 py-2.5 text-center">Side</th>}
                       <th className="px-3 py-2.5 text-right">Investment</th>
-                      <th className="px-3 py-2.5 text-right">Share (%)</th>
+                      <th className="px-3 py-2.5 text-right">{isCallPut ? "Side Share" : "Share (%)"}</th>
                       {pool.status === "COMPLETED" && (
                         <th className="px-3 py-2.5 text-right text-indigo-600 dark:text-indigo-400 font-bold">Payout</th>
                       )}
@@ -832,6 +1500,17 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                             </span>
                             {isSelf && <span className="text-[9px] bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-400 px-1.5 py-0.5 rounded uppercase font-extrabold">You</span>}
                           </td>
+                          {isCallPut && (
+                            <td className="px-2 py-2.5 text-center font-sans">
+                              <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold ${
+                                p.side === "PUT"
+                                  ? "bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300"
+                                  : "bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300"
+                              }`}>
+                                {p.side || "CALL"}
+                              </span>
+                            </td>
+                          )}
                           <td className="px-3 py-2.5 text-right">₹{p.amount}</td>
                           <td className="px-3 py-2.5 text-right">{p.sharePercentage.toFixed(1)}%</td>
                           {pool.status === "COMPLETED" && pool.outcome && (

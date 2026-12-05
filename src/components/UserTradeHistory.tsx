@@ -74,15 +74,16 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
         </div>
       ) : (
         <div className="border border-slate-100 dark:border-slate-800 rounded-xl overflow-hidden overflow-x-auto max-h-[280px] overflow-y-auto scrollbar-thin">
-          <table className="w-full text-left text-xs min-w-[650px]">
+          <table className="w-full text-left text-xs min-w-[740px]">
             <thead className="sticky top-0 z-10">
               <tr className="bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 font-bold border-b border-slate-100 dark:border-slate-800/80 whitespace-nowrap">
                 <th className="px-4 py-3">Pool ID / Date</th>
                 <th className="px-4 py-3">Direction</th>
-                <th className="px-4 py-3 text-right">My Stake Amount</th>
-                <th className="px-4 py-3 text-right">My Pool Share</th>
-                <th className="px-4 py-3 text-right">Net Profit / Loss Share</th>
-                <th className="px-4 py-3 text-right">Total Payout Received</th>
+                <th className="px-4 py-3 text-right">My Investment</th>
+                <th className="px-4 py-3 text-right">My Share</th>
+                <th className="px-4 py-3 text-right">Loss / Profit</th>
+                <th className="px-4 py-3 text-right">Commission</th>
+                <th className="px-4 py-3 text-right">Final Payout</th>
                 <th className="px-4 py-3 text-center">Status</th>
               </tr>
             </thead>
@@ -92,13 +93,21 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
                 const isCompleted = pool.status === "COMPLETED";
                 const isRefunded = pool.status === "REFUNDED";
                 const isFree = pool.isFreePool;
+                const isCallPut = !!pool.isCallPutPool;
+                const cpBreakdown = isCallPut ? pool.outcome?.callPutSettlement?.userBreakdowns?.[currentUser.id] : undefined;
+                const userSide = isCallPut ? (participant?.side || cpBreakdown?.side || "CALL") : pool.tradeType;
                 
-                // Calculate proportional gain/loss
+                // Calculate proportional gain/loss & commission transparently
                 let profitLossShare = 0;
+                let commissionPaid: number | null = null;
                 let totalPayout = participant ? participant.amount : 0;
 
                 if (isCompleted && pool.outcome) {
-                  if (isFree) {
+                  if (cpBreakdown) {
+                    profitLossShare = cpBreakdown.profitOrLoss;
+                    commissionPaid = cpBreakdown.commission;
+                    totalPayout = cpBreakdown.finalPayout;
+                  } else if (isFree) {
                     profitLossShare = pool.outcome.isProfit ? (pool.freeRewardAmount || 10) : 0;
                     totalPayout = profitLossShare;
                   } else {
@@ -114,6 +123,8 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
 
                 const sharePct = isFree 
                   ? (100 / Math.max(1, pool.participantsCount)) 
+                  : cpBreakdown
+                  ? cpBreakdown.winningSideSharePct
                   : (participant?.sharePercentage || 0);
 
                 return (
@@ -126,19 +137,32 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
                             FREE
                           </span>
                         )}
+                        {isCallPut && (
+                          <span className="bg-violet-600 text-white font-extrabold text-[8px] px-1 py-0.2 rounded uppercase">
+                            CALL/PUT
+                          </span>
+                        )}
                       </div>
                       <span className="text-[9px] text-slate-400 dark:text-slate-500 mt-0.5 block font-mono">
                         {new Date(pool.createdAt).toLocaleDateString()} at {new Date(pool.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                       </span>
+                      {typeof (pool.entryPrice ?? pool.outcome?.entryPrice) === "number" && (
+                        <span className="text-[9px] text-indigo-600 dark:text-indigo-400 mt-0.5 block font-mono">
+                          Entry {(pool.entryPrice ?? pool.outcome?.entryPrice)}
+                          {typeof (pool.exitPrice ?? pool.outcome?.exitPrice) === "number"
+                            ? ` → Close ${(pool.exitPrice ?? pool.outcome?.exitPrice)}`
+                            : ""}
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3 font-sans">
                       <span className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded text-[10px] font-bold ${
-                        pool.tradeType === "CALL"
+                        userSide === "CALL"
                           ? "bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 border border-emerald-100/30"
                           : "bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-400 border border-rose-100/30"
                       }`}>
-                        {pool.tradeType === "CALL" ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
-                        {pool.tradeType}
+                        {userSide === "CALL" ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
+                        {userSide}
                       </span>
                     </td>
                     <td className="px-4 py-3 text-right font-bold text-slate-800 dark:text-slate-300">
@@ -150,27 +174,62 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
                     <td className={`px-4 py-3 text-right font-bold ${
                       !isCompleted
                         ? "text-slate-400"
-                        : profitLossShare >= 0 
-                          ? "text-emerald-600 dark:text-emerald-400" 
-                          : "text-rose-600 dark:text-rose-400"
+                        : profitLossShare > 0
+                          ? "text-emerald-600 dark:text-emerald-400"
+                          : profitLossShare < 0
+                          ? "text-rose-600 dark:text-rose-400"
+                          : "text-slate-500"
                     }`}>
-                      {!isCompleted ? "—" : (profitLossShare >= 0 ? "+" : "-") + "₹" + Math.abs(profitLossShare).toFixed(2)}
+                      {!isCompleted ? "—" : (profitLossShare > 0 ? "+" : profitLossShare < 0 ? "-" : "") + "₹" + Math.abs(profitLossShare).toFixed(2)}
+                    </td>
+                    <td className="px-4 py-3 text-right text-amber-600 dark:text-amber-400 font-semibold">
+                      {commissionPaid !== null
+                        ? commissionPaid > 0
+                          ? `-₹${commissionPaid.toFixed(2)}`
+                          : "₹0.00"
+                        : "—"}
                     </td>
                     <td className="px-4 py-3 text-right font-extrabold text-slate-800 dark:text-slate-200">
                       {isCompleted ? `₹${totalPayout.toFixed(2)}` : isRefunded ? `₹${(participant?.amount || 0).toFixed(2)}` : "—"}
                     </td>
                     <td className="px-4 py-3 text-center font-sans">
-                      <span className={`inline-block px-2 py-0.5 text-[9px] font-bold uppercase rounded ${
-                        pool.status === "WAITING"
-                          ? "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 border border-amber-100/30"
-                          : pool.status === "ACTIVE"
-                          ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-100/30"
-                          : pool.status === "COMPLETED"
-                          ? "bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-400 border border-indigo-100/30"
-                          : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400"
-                      }`}>
-                        {pool.status}
-                      </span>
+                      {(() => {
+                        const isDrawResult =
+                          isCompleted &&
+                          (pool.outcome?.isDraw ||
+                            pool.outcome?.winningSide === "DRAW" ||
+                            pool.outcome?.callPutSettlement?.isDraw);
+                        const isUserWin =
+                          isCompleted &&
+                          !isDrawResult &&
+                          (cpBreakdown ? cpBreakdown.isWinner : !!pool.outcome?.isProfit);
+                        const statusLabel = isCompleted
+                          ? isDrawResult
+                            ? "DRAW"
+                            : cpBreakdown && pool.outcome?.callPutSettlement?.isNoOpponentRefund
+                            ? "REFUNDED"
+                            : isUserWin
+                            ? "WIN"
+                            : "LOSS"
+                          : pool.status;
+                        return (
+                          <span className={`inline-block px-2 py-0.5 text-[9px] font-bold uppercase rounded ${
+                            pool.status === "WAITING"
+                              ? "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 border border-amber-100/30"
+                              : pool.status === "ACTIVE"
+                              ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-100/30"
+                              : isCompleted
+                              ? isDrawResult
+                                ? "bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300"
+                                : isUserWin
+                                ? "bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300"
+                                : "bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300"
+                              : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400"
+                          }`}>
+                            {statusLabel}
+                          </span>
+                        );
+                      })()}
                     </td>
                   </tr>
                 );

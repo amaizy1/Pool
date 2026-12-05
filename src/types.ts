@@ -167,14 +167,70 @@ export interface Participant {
   amount: number;
   sharePercentage: number;
   joinedAt: string;
+  side?: TradeType; // "CALL" | "PUT" for CALL/PUT winner-loser battle pools
+}
+
+export interface CallPutUserSettlement {
+  userId: string;
+  userName: string;
+  email: string;
+  side: TradeType;
+  isWinner: boolean;
+  investment: number;
+  winningSideSharePct: number; // % of winning pool investment (0 for losers)
+  grossWinnings: number; // Proportional gross share of losing pool before commission
+  commission: number; // Platform commission deducted from user's share of losing pool
+  profitOrLoss: number; // Net profit (+value) for winners, -investment for losers, 0 if refunded
+  finalPayout: number; // investment + netProfit for winners, 0 for losers, investment if refunded
+}
+
+export type PoolTradeDuration = 30 | 60 | 180 | 300;
+export const POOL_TRADE_DURATIONS: Array<{ seconds: PoolTradeDuration; label: string }> = [
+  { seconds: 30, label: "30s" },
+  { seconds: 60, label: "1m" },
+  { seconds: 180, label: "3m" },
+  { seconds: 300, label: "5m" }
+];
+
+export interface CallPutSettlementSummary {
+  winningSide: TradeType | "DRAW";
+  commissionRate: number; // e.g., 5 (percent)
+  distributionRate: number; // e.g., 95 (percent)
+  callPoolTotal: number;
+  putPoolTotal: number;
+  totalWinningPool: number;
+  totalLosingPool: number; // Total collected losses from losing side
+  platformCommission: number; // Exact platform commission deducted from losing pool
+  distributablePool: number; // Exact max profit distributable to winners (totalLosingPool - platformCommission)
+  totalDistributedProfit: number; // Actual sum of net profits distributed (guaranteed <= distributablePool <= totalLosingPool)
+  isNoOpponentRefund?: boolean; // True when one side had ₹0 so principal was safely refunded
+  isDraw?: boolean; // True when entryPrice === exitPrice so all participants receive 100% principal refund
+  entryPrice?: number;
+  exitPrice?: number;
+  userBreakdowns: Record<string, CallPutUserSettlement>;
+}
+
+export interface PoolCommissionConfig {
+  defaultCommissionRate: number; // Default 5% (range 0 - 50%)
+  updatedAt?: string;
+  updatedBy?: string;
 }
 
 export interface TradeOutcome {
   profitOrLoss: number;
   isProfit: boolean;
+  isDraw?: boolean;
   percentageChange: number;
   payouts: Record<string, number>; // Maps userId -> payout (principal + profit/loss share)
   completedAt: string;
+  winningSide?: TradeType | "DRAW";
+  entryPrice?: number;
+  exitPrice?: number;
+  priceDelta?: number;
+  tradeStartedAt?: string;
+  tradeExpiresAt?: string;
+  settlementSource?: "SERVER_AUTO" | "ADMIN_MANUAL";
+  callPutSettlement?: CallPutSettlementSummary;
 }
 
 export interface TradePool {
@@ -195,13 +251,31 @@ export interface TradePool {
   expectedReturn?: number; // Expected ROI/Return percentage set by Admin
   isFreePool?: boolean; // If true, entry is free (₹0) and users can win freeRewardAmount on Win
   freeRewardAmount?: number; // Fixed reward amount (e.g. ₹10) given to each user on Win
+
+  // CALL/PUT Winner-Loser Pari-Mutuel Pool fields
+  isCallPutPool?: boolean;
+  commissionRate?: number; // Platform commission % deducted from losing pool (default 5%)
+  callTotal?: number; // Total amount staked on CALL side
+  putTotal?: number; // Total amount staked on PUT side
+  callParticipantsCount?: number;
+  putParticipantsCount?: number;
+
+  // Live Market Execution & Server-Authoritative Price Settlement fields
+  tradeDurationSeconds?: number; // Selected trade expiry duration: 30, 60, 180, or 300 seconds
+  participantsLockedAt?: string; // ISO timestamp when funding ended and participants were locked
+  tradeStartedAt?: string; // ISO timestamp when server captured entryPrice and started trade
+  tradeExpiresAt?: string; // ISO timestamp when server captures exitPrice and settles trade
+  settledAt?: string; // ISO timestamp when atomic settlement completed
+  entryPrice?: number; // Verified server-captured common entry price for all participants
+  exitPrice?: number; // Verified server-captured closing price at trade expiry
+  priceSource?: string; // Authoritative server feed identifier
   
   // Trading Asset Pair & Execution Schedule fields
   assetPair?: string; // e.g. "BTC/USDT", "EUR/USD", "XAU/USD (Gold)"
   tradingSymbol?: string; // e.g. "BINANCE:BTCUSDT", "FX:EURUSD", "OANDA:XAUUSD"
   symbol?: string;
   scheduledExecutionTime?: string; // e.g. "Today at 02:30 PM IST"
-  timeframe?: string; // e.g. "5M", "15M"
+  timeframe?: string; // e.g. "30S", "1M", "3M", "5M"
   riskLevel?: RiskLevel; // "NO_RISK" | "LOW" | "MEDIUM" | "HIGH"
 }
 

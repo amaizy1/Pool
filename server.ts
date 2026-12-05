@@ -20,6 +20,11 @@ import {
   runTransaction,
   increment
 } from "firebase/firestore";
+import {
+  calculateCallPutPoolSettlement,
+  DEFAULT_POOL_COMMISSION_RATE,
+  normalizeCommissionRate
+} from "./src/utils/callPutPoolMath.ts";
 
 // Read Firebase Config
 let firebaseConfig: any = {};
@@ -1180,6 +1185,874 @@ app.post("/api/solo/settle", async (req, res) => {
     return res.status(statusCode).json(result);
   } catch {
     return res.status(500).json({ ok: false, error: "Failed to process trade settlement." });
+  }
+});
+
+// =========================================================================
+// 2b. SERVER-SIDE AUTHORITATIVE SHARED POOL TRADING ENGINE (LIVE PRICE LOCK & SETTLE)
+// Reuses the exact same live TradingView + Binance price feed used by Solo Options Trading.
+// Never trusts client-side prices or allows duplicate start/settlement.
+// =========================================================================
+const ALLOWED_POOL_TRADE_DURATIONS = new Set<number>([30, 60, 180, 300]);
+
+function normalizePoolTradeDurationSeconds(rawDuration?: number, timeframe?: string): number {
+  if (typeof rawDuration === "number" && ALLOWED_POOL_TRADE_DURATIONS.has(rawDuration)) {
+    return rawDuration;
+  }
+  const tf = String(timeframe || "").toUpperCase().trim();
+  if (tf === "30S") return 30;
+  if (tf === "1M") return 60;
+  if (tf === "3M") return 180;
+  if (tf === "5M") return 300;
+  return 60; // Default 1m expiry
+}
+
+function warmPoolLiveFeed(tradingSymbol?: string, assetPair?: string): string {
+  const raw = (tradingSymbol || assetPair || "BINANCE:BTCUSDT").trim();
+  const upper = raw.toUpperCase();
+  const clean = upper
+    .replace(/^(BINANCE:|OANDA:|FX:|TVC:|CURRENCYCOM:|CAPITALCOM:|FX_IDC:|NSE:|DERIV:)/, "")
+    .replace(/[^A-Z0-9]/g, "");
+
+  if (upper.startsWith("BINANCE:") || /USDT$/.test(clean)) {
+    ensureServerBinanceSubscription(raw);
+    return "SERVER_BINANCE_LIVE_FEED";
+  }
+  ensureServerTvSubscription(raw);
+  return "SERVER_TRADINGVIEW_LIVE_FEED";
+}
+
+interface PoolStartResult {
+  ok: boolean;
+  action?: "STARTED" | "ALREADY_STARTED" | "REFUNDED_EMPTY" | "REFUNDED_ONE_SIDED" | "ALREADY_FINISHED";
+  notExpiredYet?: boolean;
+  remainingMs?: number;
+  entryPrice?: number;
+  tradeStartedAt?: string;
+  tradeExpiresAt?: string;
+  tradeDurationSeconds?: number;
+  priceSource?: string;
+  error?: string;
+  httpStatus?: number;
+}
+
+interface PoolSettleResult {
+  ok: boolean;
+  alreadySettled?: boolean;
+  notExpiredYet?: boolean;
+  remainingMs?: number;
+  winningSide?: "CALL" | "PUT" | "DRAW";
+  entryPrice?: number;
+  exitPrice?: number;
+  settledAt?: string;
+  error?: string;
+  httpStatus?: number;
+}
+
+const poolStartPromises = new Map<string, Promise<PoolStartResult>>();
+const poolSettlingPromises = new Map<string, Promise<PoolSettleResult>>();
+const scheduledPoolFundingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const scheduledPoolExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let isServerPoolSweeperRunning = false;
+
+const MAX_SAFE_TIMEOUT_MS = 2_000_000_000; // Stay safely under Node.js 32-bit signed int limit (2^31 - 1)
+
+function scheduleExactPoolFundingExpiry(poolId: string, expiresAtIso: string) {
+  if (!poolId) return;
+  const expiryMs = new Date(expiresAtIso).getTime();
+  if (!isFinite(expiryMs)) return;
+
+  if (scheduledPoolFundingTimers.has(poolId)) return;
+
+  const delayMs = Math.max(0, expiryMs - Date.now());
+  if (delayMs > MAX_SAFE_TIMEOUT_MS) return;
+
+  const timer = setTimeout(() => {
+    scheduledPoolFundingTimers.delete(poolId);
+    startTradePoolAuthoritative(poolId).catch(() => {});
+  }, delayMs);
+  scheduledPoolFundingTimers.set(poolId, timer);
+}
+
+function scheduleExactPoolTradeExpiry(poolId: string, tradeExpiresAtIso: string) {
+  if (!poolId) return;
+  const endMs = new Date(tradeExpiresAtIso).getTime();
+  if (!isFinite(endMs)) return;
+
+  if (scheduledPoolExpiryTimers.has(poolId)) return;
+
+  const delayMs = Math.max(0, endMs - Date.now());
+  if (delayMs > MAX_SAFE_TIMEOUT_MS) return;
+
+  const timer = setTimeout(() => {
+    scheduledPoolExpiryTimers.delete(poolId);
+    settleTradePoolAuthoritative(poolId).catch(() => {});
+  }, delayMs);
+  scheduledPoolExpiryTimers.set(poolId, timer);
+}
+
+async function refundExpiredPoolAtomic(
+  poolId: string,
+  reasonLabel: string
+): Promise<boolean> {
+  const poolRef = doc(db, "trade_pools", poolId);
+  let refunded = false;
+
+  await runTransaction(db, async (transaction) => {
+    const poolSnap = await transaction.get(poolRef);
+    if (!poolSnap.exists()) return;
+    const pool: any = poolSnap.data();
+
+    if (pool.status !== "WAITING" && !(pool.status === "ACTIVE" && !(typeof pool.entryPrice === "number" && pool.entryPrice > 0))) {
+      return;
+    }
+
+    const participantsMap = pool.participants || {};
+    const participantIds = Object.keys(participantsMap);
+
+    // Step 1: Read all user docs first
+    const userDocs: Record<string, { ref: any; data: any }> = {};
+    for (const uid of participantIds) {
+      const uRef = doc(db, "users", uid);
+      const uSnap = await transaction.get(uRef);
+      if (uSnap.exists()) {
+        userDocs[uid] = { ref: uRef, data: uSnap.data() };
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+
+    // Step 2: Release locked funds and refund principal
+    for (const uid of participantIds) {
+      const p = participantsMap[uid];
+      const uEntry = userDocs[uid];
+      const stake = Number(p?.amount || 0);
+      if (!uEntry || stake <= 0 || pool.isFreePool) continue;
+
+      const u = uEntry.data;
+      const avail = Math.max(0, Number(u.availableBalance ?? u.balance ?? 0));
+      const locked = Math.max(0, Number(u.lockedBalance ?? 0));
+      const nextAvail = Math.round((avail + stake) * 100) / 100;
+      const nextLocked = Math.max(0, Math.round((locked - stake) * 100) / 100);
+      const nextBal = Math.round((nextAvail + nextLocked) * 100) / 100;
+
+      transaction.update(uEntry.ref, {
+        availableBalance: nextAvail,
+        lockedBalance: nextLocked,
+        balance: nextBal
+      });
+
+      const txId = `tx_pool_ref_${Date.now()}_${uid.slice(0, 6)}_${Math.floor(Math.random() * 10000)}`;
+      transaction.set(doc(db, "wallet_transactions", txId), {
+        id: txId,
+        userId: uid,
+        userEmail: u.email || p.email || "",
+        userName: u.name || p.userName || "Trader",
+        type: "TRADE_REFUND",
+        amount: stake,
+        status: "APPROVED",
+        createdAt: nowIso,
+        balanceBefore: avail,
+        balanceAfter: nextAvail,
+        referenceId: poolId,
+        txDetails: `Pool Refund (${reasonLabel}): ₹${stake.toFixed(2)} returned to wallet (${pool.assetPair || poolId})`
+      });
+    }
+
+    transaction.update(poolRef, {
+      status: "REFUNDED",
+      settledAt: nowIso
+    });
+    refunded = true;
+  });
+
+  return refunded;
+}
+
+/**
+ * Phase A (Server-Authoritative):
+ * When funding expires (or cap is reached):
+ * 1. Lock all participants
+ * 2. Capture live asset price from existing server TradingView/Binance feed as common entry price
+ * 3. Start pool trade simultaneously for all participants with selected expiry duration (30s, 1m, 3m, 5m)
+ */
+async function startTradePoolAuthoritative(poolId: string): Promise<PoolStartResult> {
+  const existing = poolStartPromises.get(poolId);
+  if (existing) return existing;
+
+  const work = (async (): Promise<PoolStartResult> => {
+    try {
+      const poolRef = doc(db, "trade_pools", poolId);
+      const preSnap = await getDoc(poolRef);
+      if (!preSnap.exists()) {
+        return { ok: false, error: "Trade pool not found.", httpStatus: 404 };
+      }
+
+      const prePool: any = preSnap.data();
+      if (prePool.status === "COMPLETED" || prePool.status === "REFUNDED") {
+        return { ok: true, action: "ALREADY_FINISHED", httpStatus: 200 };
+      }
+
+      if (
+        prePool.status === "ACTIVE" &&
+        typeof prePool.entryPrice === "number" &&
+        prePool.entryPrice > 0 &&
+        prePool.tradeExpiresAt
+      ) {
+        scheduleExactPoolTradeExpiry(poolId, prePool.tradeExpiresAt);
+        return {
+          ok: true,
+          action: "ALREADY_STARTED",
+          entryPrice: prePool.entryPrice,
+          tradeStartedAt: prePool.tradeStartedAt,
+          tradeExpiresAt: prePool.tradeExpiresAt,
+          tradeDurationSeconds: prePool.tradeDurationSeconds,
+          priceSource: prePool.priceSource
+        };
+      }
+
+      // Prevent premature start before funding expiry unless cap/maxParticipants already activated the pool
+      if (prePool.status === "WAITING" && prePool.expiresAt) {
+        const expiryMs = new Date(prePool.expiresAt).getTime();
+        const now = Date.now();
+        if (isFinite(expiryMs) && now < expiryMs - 300) {
+          return {
+            ok: false,
+            notExpiredYet: true,
+            remainingMs: Math.max(0, expiryMs - now),
+            httpStatus: 202
+          };
+        }
+      }
+
+      const participantsList: any[] = Object.values(prePool.participants || {}).filter(
+        (p: any) => p && p.userId
+      );
+
+      if (participantsList.length === 0) {
+        await refundExpiredPoolAtomic(poolId, "No Participants Joined");
+        return { ok: true, action: "REFUNDED_EMPTY", httpStatus: 200 };
+      }
+
+      // CALL/PUT pools require opposing liquidity on BOTH sides; single-sided pools safely refund 100% principal
+      if (prePool.isCallPutPool) {
+        const callSum: number = participantsList
+          .filter((p: any) => (p.side || "CALL") === "CALL")
+          .reduce((s: number, p: any) => s + Number(p.amount || 0), 0);
+        const putSum: number = participantsList
+          .filter((p: any) => p.side === "PUT")
+          .reduce((s: number, p: any) => s + Number(p.amount || 0), 0);
+        if (callSum <= 0 || putSum <= 0) {
+          await refundExpiredPoolAtomic(poolId, "Single-Sided CALL/PUT Pool");
+          return { ok: true, action: "REFUNDED_ONE_SIDED", httpStatus: 200 };
+        }
+      }
+
+      // Capture verified server-side live entry price from the existing TradingView / Binance feed
+      const priceSource = warmPoolLiveFeed(prePool.tradingSymbol, prePool.assetPair);
+      const liveEntryPrice = await resolveAuthoritativeServerExitPrice(
+        prePool.tradingSymbol,
+        prePool.assetPair
+      );
+
+      if (typeof liveEntryPrice !== "number" || !isFinite(liveEntryPrice) || liveEntryPrice <= 0) {
+        // Schedule a rapid 2s retry while live feed ticks arrive
+        setTimeout(() => startTradePoolAuthoritative(poolId).catch(() => {}), 2000);
+        return {
+          ok: false,
+          error: "Live market price feed is initializing. Retrying automatically.",
+          httpStatus: 503
+        };
+      }
+
+      let txResult: PoolStartResult = { ok: false, error: "Could not start pool trade." };
+
+      await runTransaction(db, async (transaction) => {
+        const curSnap = await transaction.get(poolRef);
+        if (!curSnap.exists()) {
+          txResult = { ok: false, error: "Trade pool not found.", httpStatus: 404 };
+          return;
+        }
+        const cur: any = curSnap.data();
+
+        if (cur.status === "COMPLETED" || cur.status === "REFUNDED") {
+          txResult = { ok: true, action: "ALREADY_FINISHED", httpStatus: 200 };
+          return;
+        }
+
+        if (
+          cur.status === "ACTIVE" &&
+          typeof cur.entryPrice === "number" &&
+          cur.entryPrice > 0 &&
+          cur.tradeExpiresAt
+        ) {
+          txResult = {
+            ok: true,
+            action: "ALREADY_STARTED",
+            entryPrice: cur.entryPrice,
+            tradeStartedAt: cur.tradeStartedAt,
+            tradeExpiresAt: cur.tradeExpiresAt,
+            tradeDurationSeconds: cur.tradeDurationSeconds,
+            priceSource: cur.priceSource
+          };
+          return;
+        }
+
+        const nowMs = Date.now();
+        const durationSec = normalizePoolTradeDurationSeconds(cur.tradeDurationSeconds, cur.timeframe);
+        const startedIso = new Date(nowMs).toISOString();
+        const expiresIso = new Date(nowMs + durationSec * 1000).toISOString();
+
+        transaction.update(poolRef, {
+          status: "ACTIVE",
+          participantsLockedAt: startedIso,
+          tradeStartedAt: startedIso,
+          tradeExpiresAt: expiresIso,
+          tradeDurationSeconds: durationSec,
+          entryPrice: liveEntryPrice,
+          priceSource
+        });
+
+        txResult = {
+          ok: true,
+          action: "STARTED",
+          entryPrice: liveEntryPrice,
+          tradeStartedAt: startedIso,
+          tradeExpiresAt: expiresIso,
+          tradeDurationSeconds: durationSec,
+          priceSource
+        };
+      });
+
+      if (txResult.ok && txResult.tradeExpiresAt) {
+        scheduleExactPoolTradeExpiry(poolId, txResult.tradeExpiresAt);
+        console.log(
+          `[Server Pool Engine] Pool ${poolId} (${prePool.assetPair}) LOCKED & STARTED | Entry: ${txResult.entryPrice} | Duration: ${txResult.tradeDurationSeconds}s | Expires: ${txResult.tradeExpiresAt}`
+        );
+      }
+
+      return txResult;
+    } catch (err: any) {
+      console.error(`[Server Pool Engine Start Error] ${poolId}:`, err?.message);
+      return { ok: false, error: "Unable to start pool trade right now.", httpStatus: 500 };
+    } finally {
+      poolStartPromises.delete(poolId);
+    }
+  })();
+
+  poolStartPromises.set(poolId, work);
+  return work;
+}
+
+/**
+ * Phase B (Server-Authoritative):
+ * At selected trade expiry (30s / 1m / 3m / 5m):
+ * 1. Capture verified server closing price from existing TradingView / Binance feed
+ * 2. Determine CALL/PUT WIN, LOSS, or DRAW automatically
+ * 3. Deduct platform commission (default 5%) and distribute remaining losing pool proportionally among winners
+ * 4. Save all prices, timestamps, results, and payouts atomically in Firestore (prevents duplicate settlement)
+ */
+async function settleTradePoolAuthoritative(poolId: string): Promise<PoolSettleResult> {
+  const existing = poolSettlingPromises.get(poolId);
+  if (existing) return existing;
+
+  const work = (async (): Promise<PoolSettleResult> => {
+    try {
+      const poolRef = doc(db, "trade_pools", poolId);
+      const preSnap = await getDoc(poolRef);
+      if (!preSnap.exists()) {
+        return { ok: false, error: "Trade pool not found.", httpStatus: 404 };
+      }
+
+      const prePool: any = preSnap.data();
+
+      // Guard against duplicate settlement
+      if (prePool.status === "COMPLETED" || prePool.status === "REFUNDED" || prePool.outcome || prePool.settledAt) {
+        return {
+          ok: true,
+          alreadySettled: true,
+          winningSide: prePool.outcome?.winningSide,
+          entryPrice: prePool.entryPrice ?? prePool.outcome?.entryPrice,
+          exitPrice: prePool.exitPrice ?? prePool.outcome?.exitPrice,
+          settledAt: prePool.settledAt ?? prePool.outcome?.completedAt
+        };
+      }
+
+      if (prePool.status !== "ACTIVE") {
+        return { ok: false, error: `Pool is ${prePool.status}, not ACTIVE.`, httpStatus: 400 };
+      }
+
+      // If pool was marked ACTIVE before entryPrice was captured, start it now
+      if (!(typeof prePool.entryPrice === "number" && prePool.entryPrice > 0) || !prePool.tradeExpiresAt) {
+        await startTradePoolAuthoritative(poolId);
+        return { ok: false, notExpiredYet: true, httpStatus: 202 };
+      }
+
+      const endMs = new Date(prePool.tradeExpiresAt).getTime();
+      const now = Date.now();
+      if (isFinite(endMs) && now < endMs - 300) {
+        return {
+          ok: false,
+          notExpiredYet: true,
+          remainingMs: Math.max(0, endMs - now),
+          httpStatus: 202
+        };
+      }
+
+      // Capture verified server-side closing price (NEVER trust client price)
+      warmPoolLiveFeed(prePool.tradingSymbol, prePool.assetPair);
+      const resolvedExitPrice = await resolveAuthoritativeServerExitPrice(
+        prePool.tradingSymbol,
+        prePool.assetPair
+      );
+
+      if (typeof resolvedExitPrice !== "number" || !isFinite(resolvedExitPrice) || resolvedExitPrice <= 0) {
+        setTimeout(() => settleTradePoolAuthoritative(poolId).catch(() => {}), 2000);
+        return {
+          ok: false,
+          error: "Verified closing price temporarily unavailable. Retrying automatically.",
+          httpStatus: 503
+        };
+      }
+
+      let txOutcome: PoolSettleResult = { ok: false, error: "Settlement skipped." };
+
+      await runTransaction(db, async (transaction) => {
+        // Step 1: Execute ALL Firestore reads BEFORE any writes
+        const curSnap = await transaction.get(poolRef);
+        if (!curSnap.exists()) {
+          txOutcome = { ok: false, error: "Trade pool not found.", httpStatus: 404 };
+          return;
+        }
+        const cur: any = curSnap.data();
+
+        // Atomic duplicate-settlement guard
+        if (cur.status !== "ACTIVE" || cur.outcome || cur.settledAt) {
+          txOutcome = {
+            ok: true,
+            alreadySettled: true,
+            winningSide: cur.outcome?.winningSide,
+            entryPrice: cur.entryPrice ?? cur.outcome?.entryPrice,
+            exitPrice: cur.exitPrice ?? cur.outcome?.exitPrice,
+            settledAt: cur.settledAt ?? cur.outcome?.completedAt
+          };
+          return;
+        }
+
+        let effectiveCommissionRate = cur.commissionRate;
+        if (cur.isCallPutPool && (typeof effectiveCommissionRate !== "number" || !isFinite(effectiveCommissionRate))) {
+          const cfgSnap = await transaction.get(doc(db, "app_settings", "pool_commission_config"));
+          effectiveCommissionRate = cfgSnap.exists()
+            ? normalizeCommissionRate((cfgSnap.data() as any)?.defaultCommissionRate)
+            : DEFAULT_POOL_COMMISSION_RATE;
+        } else if (cur.isCallPutPool) {
+          effectiveCommissionRate = normalizeCommissionRate(effectiveCommissionRate);
+        }
+
+        const participantsMap = cur.participants || {};
+        const participantIds = Object.keys(participantsMap);
+        const userDocs: Record<string, { ref: any; data: any }> = {};
+        for (const uid of participantIds) {
+          const uRef = doc(db, "users", uid);
+          const uSnap = await transaction.get(uRef);
+          if (uSnap.exists()) {
+            userDocs[uid] = { ref: uRef, data: uSnap.data() };
+          }
+        }
+
+        // Step 2: Pure server-side price comparison & payout math
+        const entry = Number(cur.entryPrice);
+        const exit = Number(resolvedExitPrice);
+        const priceDelta = Number((exit - entry).toFixed(8));
+        const settledIso = new Date().toISOString();
+
+        if (cur.isCallPutPool) {
+          const winningSide: "CALL" | "PUT" | "DRAW" =
+            exit > entry ? "CALL" : exit < entry ? "PUT" : "DRAW";
+
+          const summary = calculateCallPutPoolSettlement(
+            participantsMap,
+            winningSide,
+            effectiveCommissionRate,
+            { entryPrice: entry, exitPrice: exit }
+          );
+
+          // Hard safety invariant: total distribution + commission can NEVER exceed collected losses
+          if (!summary.isDraw && !summary.isNoOpponentRefund) {
+            const distP = Math.round(summary.totalDistributedProfit * 100);
+            const commP = Math.round(summary.platformCommission * 100);
+            const lossP = Math.round(summary.totalLosingPool * 100);
+            if (distP > lossP || distP + commP > lossP) {
+              throw new Error("Settlement invariant violation: payout exceeded collected losses.");
+            }
+          }
+
+          const payouts: Record<string, number> = {};
+
+          for (const uid of Object.keys(summary.userBreakdowns)) {
+            const row = summary.userBreakdowns[uid];
+            payouts[uid] = row.finalPayout;
+
+            const uEntry = userDocs[uid];
+            if (!uEntry) continue;
+            const u = uEntry.data;
+            const avail = Math.max(0, Number(u.availableBalance ?? u.balance ?? 0));
+            const locked = Math.max(0, Number(u.lockedBalance ?? 0));
+            const nextLocked = Math.max(0, Math.round((locked - row.investment) * 100) / 100);
+            const nextAvail = Math.round((avail + row.finalPayout) * 100) / 100;
+            const nextBal = Math.round((nextAvail + nextLocked) * 100) / 100;
+
+            transaction.update(uEntry.ref, {
+              availableBalance: nextAvail,
+              lockedBalance: nextLocked,
+              balance: nextBal
+            });
+
+            const txId = `tx_cp_auto_${Date.now()}_${uid.slice(0, 6)}_${Math.floor(Math.random() * 10000)}`;
+            const txType =
+              summary.isDraw || summary.isNoOpponentRefund
+                ? "TRADE_REFUND"
+                : row.isWinner
+                ? "TRADE_PROFIT"
+                : "TRADE_LOSS";
+
+            transaction.set(doc(db, "wallet_transactions", txId), {
+              id: txId,
+              userId: uid,
+              userEmail: u.email || row.email || "",
+              userName: u.name || row.userName || "Trader",
+              type: txType,
+              amount:
+                summary.isDraw || summary.isNoOpponentRefund
+                  ? row.investment
+                  : row.isWinner
+                  ? row.profitOrLoss
+                  : row.investment,
+              status: "APPROVED",
+              createdAt: settledIso,
+              balanceBefore: avail,
+              balanceAfter: nextAvail,
+              referenceId: poolId,
+              txDetails: summary.isDraw
+                ? `CALL/PUT Pool DRAW (Entry ${entry} -> Exit ${exit}): 100% Principal Refunded ₹${row.finalPayout.toFixed(2)} (₹0 fee)`
+                : summary.isNoOpponentRefund
+                ? `CALL/PUT Pool Single-Side Refund: ₹${row.finalPayout.toFixed(2)} returned (₹0 fee)`
+                : row.isWinner
+                ? `CALL/PUT Pool WIN (${row.side} | Entry ${entry} -> Exit ${exit}): Invested ₹${row.investment.toFixed(2)}, Profit +₹${row.profitOrLoss.toFixed(2)}, Comm ₹${row.commission.toFixed(2)} (${summary.commissionRate}%), Payout ₹${row.finalPayout.toFixed(2)}`
+                : `CALL/PUT Pool LOSS (${row.side} | Entry ${entry} -> Exit ${exit}): Stake ₹${row.investment.toFixed(2)} collected into winner pool`
+            });
+          }
+
+          const outcome = {
+            profitOrLoss: summary.totalDistributedProfit,
+            isProfit: !summary.isDraw && !summary.isNoOpponentRefund && summary.totalDistributedProfit > 0,
+            isDraw: !!summary.isDraw,
+            percentageChange:
+              summary.totalWinningPool > 0
+                ? Math.round((summary.totalDistributedProfit / summary.totalWinningPool) * 10000) / 100
+                : 0,
+            payouts,
+            completedAt: settledIso,
+            winningSide,
+            entryPrice: entry,
+            exitPrice: exit,
+            priceDelta,
+            tradeStartedAt: cur.tradeStartedAt,
+            tradeExpiresAt: cur.tradeExpiresAt,
+            settlementSource: "SERVER_AUTO",
+            callPutSettlement: summary
+          };
+
+          transaction.update(poolRef, {
+            status: "COMPLETED",
+            exitPrice: exit,
+            settledAt: settledIso,
+            outcome
+          });
+
+          txOutcome = {
+            ok: true,
+            alreadySettled: false,
+            winningSide,
+            entryPrice: entry,
+            exitPrice: exit,
+            settledAt: settledIso
+          };
+        } else {
+          // Standard or Free Pool server-authoritative settlement
+          const isDraw = exit === entry;
+          const isWin = !isDraw && (cur.tradeType === "CALL" ? exit > entry : exit < entry);
+          const winningSide: "CALL" | "PUT" | "DRAW" = isDraw ? "DRAW" : exit > entry ? "CALL" : "PUT";
+          const expectedPct = Number(cur.expectedReturn || 15);
+          const freeReward = Number(cur.freeRewardAmount || 10);
+
+          const payouts: Record<string, number> = {};
+          let totalNetProfitOrLoss = 0;
+
+          for (const uid of participantIds) {
+            const p = participantsMap[uid];
+            const stake = cur.isFreePool ? 0 : Number(p?.amount || 0);
+            let payout = 0;
+            let userPnl = 0;
+
+            if (isDraw) {
+              payout = stake;
+              userPnl = 0;
+            } else if (cur.isFreePool) {
+              payout = isWin ? freeReward : 0;
+              userPnl = payout;
+            } else if (isWin) {
+              userPnl = Math.round(((stake * expectedPct) / 100) * 100) / 100;
+              payout = Math.round((stake + userPnl) * 100) / 100;
+            } else {
+              userPnl = -stake;
+              payout = 0;
+            }
+
+            payouts[uid] = payout;
+            totalNetProfitOrLoss = Math.round((totalNetProfitOrLoss + userPnl) * 100) / 100;
+
+            const uEntry = userDocs[uid];
+            if (!uEntry) continue;
+            const u = uEntry.data;
+            const avail = Math.max(0, Number(u.availableBalance ?? u.balance ?? 0));
+            const locked = Math.max(0, Number(u.lockedBalance ?? 0));
+            const nextLocked = Math.max(0, Math.round((locked - stake) * 100) / 100);
+            const nextAvail = Math.round((avail + payout) * 100) / 100;
+            const nextBal = Math.round((nextAvail + nextLocked) * 100) / 100;
+
+            transaction.update(uEntry.ref, {
+              availableBalance: nextAvail,
+              lockedBalance: nextLocked,
+              balance: nextBal
+            });
+
+            const txId = `tx_pool_auto_${Date.now()}_${uid.slice(0, 6)}_${Math.floor(Math.random() * 10000)}`;
+            transaction.set(doc(db, "wallet_transactions", txId), {
+              id: txId,
+              userId: uid,
+              userEmail: u.email || p.email || "",
+              userName: u.name || p.userName || "Trader",
+              type: isDraw
+                ? "TRADE_REFUND"
+                : cur.isFreePool
+                ? (isWin ? "BONUS" : "TRADE_LOSS")
+                : (isWin ? "TRADE_PROFIT" : "TRADE_LOSS"),
+              amount: isDraw ? stake : Math.abs(userPnl),
+              status: "APPROVED",
+              createdAt: settledIso,
+              balanceBefore: avail,
+              balanceAfter: nextAvail,
+              referenceId: poolId,
+              txDetails: isDraw
+                ? `Pool Trade DRAW (Entry ${entry} -> Exit ${exit}): Principal ₹${stake.toFixed(2)} refunded`
+                : `Pool Trade ${isWin ? "WIN" : "LOSS"} (${cur.tradeType} | Entry ${entry} -> Exit ${exit}): Payout ₹${payout.toFixed(2)}`
+            });
+          }
+
+          const outcome = {
+            profitOrLoss: totalNetProfitOrLoss,
+            isProfit: isWin,
+            isDraw,
+            percentageChange: isDraw ? 0 : isWin ? (cur.isFreePool ? 100 : expectedPct) : -100,
+            payouts,
+            completedAt: settledIso,
+            winningSide,
+            entryPrice: entry,
+            exitPrice: exit,
+            priceDelta,
+            tradeStartedAt: cur.tradeStartedAt,
+            tradeExpiresAt: cur.tradeExpiresAt,
+            settlementSource: "SERVER_AUTO"
+          };
+
+          transaction.update(poolRef, {
+            status: "COMPLETED",
+            exitPrice: exit,
+            settledAt: settledIso,
+            outcome
+          });
+
+          txOutcome = {
+            ok: true,
+            alreadySettled: false,
+            winningSide,
+            entryPrice: entry,
+            exitPrice: exit,
+            settledAt: settledIso
+          };
+        }
+      });
+
+      if (txOutcome.ok && !txOutcome.alreadySettled) {
+        console.log(
+          `[Server Pool Engine] Pool ${poolId} (${prePool.assetPair}) SETTLED -> ${txOutcome.winningSide} | Entry: ${txOutcome.entryPrice} -> Exit: ${txOutcome.exitPrice}`
+        );
+      }
+
+      return txOutcome;
+    } catch (err: any) {
+      console.error(`[Server Pool Engine Settle Error] ${poolId}:`, err?.message);
+      return { ok: false, error: "Unable to settle pool right now.", httpStatus: 500 };
+    } finally {
+      poolSettlingPromises.delete(poolId);
+    }
+  })();
+
+  poolSettlingPromises.set(poolId, work);
+  return work;
+}
+
+function startRealtimeServerPoolWatcher() {
+  try {
+    const poolsQuery = query(
+      collection(db, "trade_pools"),
+      where("status", "in", ["WAITING", "ACTIVE"])
+    );
+    onSnapshot(
+      poolsQuery,
+      (snap) => {
+        const waitingIds = new Set<string>();
+        const activeIds = new Set<string>();
+        const now = Date.now();
+
+        snap.docs.forEach((docSnap) => {
+          const poolId = docSnap.id;
+          const pool: any = docSnap.data();
+          if (!poolId) return;
+
+          // Keep the existing server TradingView / Binance price feed warm for every live pool symbol
+          warmPoolLiveFeed(pool.tradingSymbol, pool.assetPair);
+
+          if (pool.status === "WAITING" && pool.expiresAt) {
+            waitingIds.add(poolId);
+            const expMs = new Date(pool.expiresAt).getTime();
+            if (isFinite(expMs) && now >= expMs) {
+              startTradePoolAuthoritative(poolId).catch(() => {});
+            } else {
+              scheduleExactPoolFundingExpiry(poolId, pool.expiresAt);
+            }
+          } else if (pool.status === "ACTIVE") {
+            activeIds.add(poolId);
+            const hasValidEntry =
+              typeof pool.entryPrice === "number" && pool.entryPrice > 0 && !!pool.tradeExpiresAt;
+            if (!hasValidEntry) {
+              // Pool became ACTIVE (e.g. target cap hit early) -> capture authoritative server entryPrice now
+              startTradePoolAuthoritative(poolId).catch(() => {});
+            } else {
+              const endMs = new Date(pool.tradeExpiresAt).getTime();
+              if (isFinite(endMs) && now >= endMs) {
+                settleTradePoolAuthoritative(poolId).catch(() => {});
+              } else {
+                scheduleExactPoolTradeExpiry(poolId, pool.tradeExpiresAt);
+              }
+            }
+          }
+        });
+
+        for (const [id, timer] of scheduledPoolFundingTimers.entries()) {
+          if (!waitingIds.has(id)) {
+            clearTimeout(timer);
+            scheduledPoolFundingTimers.delete(id);
+          }
+        }
+        for (const [id, timer] of scheduledPoolExpiryTimers.entries()) {
+          if (!activeIds.has(id)) {
+            clearTimeout(timer);
+            scheduledPoolExpiryTimers.delete(id);
+          }
+        }
+      },
+      (err) => {
+        console.warn("[Server Real-Time Pool Watcher Warning]:", err?.message);
+      }
+    );
+  } catch (err: any) {
+    console.warn("[Server Real-Time Pool Watcher Init Warning]:", err?.message);
+  }
+}
+
+async function autoProcessTradePoolsServer() {
+  if (isServerPoolSweeperRunning) return;
+  isServerPoolSweeperRunning = true;
+  try {
+    const q = query(collection(db, "trade_pools"), where("status", "in", ["WAITING", "ACTIVE"]));
+    const snap = await getDocs(q);
+    if (snap.empty) return;
+
+    const now = Date.now();
+    const tasks: Promise<any>[] = [];
+
+    for (const docSnap of snap.docs) {
+      const poolId = docSnap.id;
+      const pool: any = docSnap.data();
+
+      if (pool.status === "WAITING" && pool.expiresAt) {
+        const expMs = new Date(pool.expiresAt).getTime();
+        if (isFinite(expMs) && now >= expMs && !poolStartPromises.has(poolId)) {
+          tasks.push(startTradePoolAuthoritative(poolId));
+        }
+      } else if (pool.status === "ACTIVE") {
+        const hasValidEntry =
+          typeof pool.entryPrice === "number" && pool.entryPrice > 0 && !!pool.tradeExpiresAt;
+        if (!hasValidEntry && !poolStartPromises.has(poolId)) {
+          tasks.push(startTradePoolAuthoritative(poolId));
+        } else if (hasValidEntry) {
+          const endMs = new Date(pool.tradeExpiresAt).getTime();
+          if (isFinite(endMs) && now >= endMs && !poolSettlingPromises.has(poolId)) {
+            tasks.push(settleTradePoolAuthoritative(poolId));
+          }
+        }
+      }
+    }
+
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
+    }
+  } catch (err: any) {
+    console.error("[Server Pool Sweeper Error]:", err?.message);
+  } finally {
+    isServerPoolSweeperRunning = false;
+  }
+}
+
+startRealtimeServerPoolWatcher();
+setTimeout(autoProcessTradePoolsServer, 3000);
+setInterval(autoProcessTradePoolsServer, 15000);
+
+/**
+ * API: Trigger Server-Authoritative Pool Start (Lock Participants + Capture Live Entry Price)
+ * NEVER trusts client-side prices or timestamps.
+ */
+app.post("/api/pool/start", async (req, res) => {
+  try {
+    const rawPoolId = req.body?.poolId;
+    if (typeof rawPoolId !== "string" || !/^[A-Za-z0-9_-]{4,128}$/.test(rawPoolId.trim())) {
+      return res.status(400).json({ ok: false, error: "Valid poolId is required." });
+    }
+    const result = await startTradePoolAuthoritative(rawPoolId.trim());
+    const statusCode = result.httpStatus || (result.ok ? 200 : 400);
+    return res.status(statusCode).json(result);
+  } catch {
+    return res.status(500).json({ ok: false, error: "Failed to start pool trade." });
+  }
+});
+
+/**
+ * API: Trigger Server-Authoritative Pool Settlement (Capture Verified Closing Price + Payouts)
+ * NEVER trusts client-side prices or allows duplicate settlement.
+ */
+app.post("/api/pool/settle", async (req, res) => {
+  try {
+    const rawPoolId = req.body?.poolId;
+    if (typeof rawPoolId !== "string" || !/^[A-Za-z0-9_-]{4,128}$/.test(rawPoolId.trim())) {
+      return res.status(400).json({ ok: false, error: "Valid poolId is required." });
+    }
+    const result = await settleTradePoolAuthoritative(rawPoolId.trim());
+    const statusCode = result.httpStatus || (result.ok ? 200 : 400);
+    return res.status(statusCode).json(result);
+  } catch {
+    return res.status(500).json({ ok: false, error: "Failed to settle pool trade." });
   }
 });
 
