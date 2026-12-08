@@ -1,10 +1,21 @@
 import React, { useState, useEffect } from "react";
-import { TradePool, POPULAR_TRADING_PAIRS, RiskLevel, TradeType, PoolCommissionConfig, POOL_TRADE_DURATIONS, PoolTradeDuration } from "../../../types";
+import {
+  TradePool,
+  POPULAR_TRADING_PAIRS,
+  RiskLevel,
+  TradeType,
+  PoolCommissionConfig,
+  POOL_TRADE_DURATIONS,
+  PoolTradeDuration,
+  CallPutAutoLaunchConfig,
+  DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG,
+  CallPutAutoLaunchTrigger
+} from "../../../types";
 import {
   Activity, PlusCircle, Check, Ban, DollarSign,
   Edit3, Trash2, Gift, Sparkles, Users, Layers, ShieldCheck,
   ArrowUpRight, ArrowDownRight, Search, Scale, Percent,
-  CheckCircle2, ChevronDown, ChevronUp, Save
+  CheckCircle2, ChevronDown, ChevronUp, Save, Repeat, Play, Pause, Clock
 } from "lucide-react";
 import {
   createNewTradePool,
@@ -15,7 +26,10 @@ import {
   subscribePoolCommissionConfig,
   savePoolCommissionConfig,
   settleCallPutTradePool,
-  updatePoolCommissionRate
+  updatePoolCommissionRate,
+  subscribeCallPutAutoLaunchConfig,
+  saveCallPutAutoLaunchConfig,
+  triggerServerCallPutAutoLaunchSync
 } from "../../../firebaseService";
 import {
   calculateCallPutPoolSettlement,
@@ -45,6 +59,19 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
     String(DEFAULT_POOL_COMMISSION_RATE)
   );
   const [isSavingGlobalComm, setIsSavingGlobalComm] = useState(false);
+
+  // CALL/PUT Auto-Launch Engine State (Server-Authoritative Back-to-Back Pools)
+  const [autoLaunchConfig, setAutoLaunchConfig] = useState<CallPutAutoLaunchConfig>(
+    DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG
+  );
+  const [autoDraft, setAutoDraft] = useState<CallPutAutoLaunchConfig>(
+    DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG
+  );
+  const [hasLoadedAutoDraft, setHasLoadedAutoDraft] = useState(false);
+  const [isSavingAutoLaunch, setIsSavingAutoLaunch] = useState(false);
+  const [isTogglingAutoLaunch, setIsTogglingAutoLaunch] = useState(false);
+  const [isTriggeringNextAuto, setIsTriggeringNextAuto] = useState(false);
+  const [showAutoSettings, setShowAutoSettings] = useState(true);
 
   // Per-pool live commission override map (poolId -> string input)
   const [poolCommOverrides, setPoolCommOverrides] = useState<Record<string, string>>({});
@@ -94,6 +121,29 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
     });
     return () => unsub();
   }, []);
+
+  // Subscribe to CALL/PUT Auto-Launch config in Firestore
+  useEffect(() => {
+    const unsub = subscribeCallPutAutoLaunchConfig((cfg) => {
+      setAutoLaunchConfig(cfg);
+      setAutoDraft((prev) => {
+        if (!hasLoadedAutoDraft) {
+          return cfg;
+        }
+        return {
+          ...prev,
+          enabled: cfg.enabled,
+          roundCounter: cfg.roundCounter,
+          lastLaunchedPoolId: cfg.lastLaunchedPoolId,
+          lastLaunchedAt: cfg.lastLaunchedAt,
+          updatedAt: cfg.updatedAt,
+          updatedBy: cfg.updatedBy
+        };
+      });
+      setHasLoadedAutoDraft(true);
+    });
+    return () => unsub();
+  }, [hasLoadedAutoDraft]);
 
   // Active & Waiting Pools
   const activePools = allPools.filter((p) => p.status === "WAITING" || p.status === "ACTIVE");
@@ -151,6 +201,78 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
       onTriggerNotification?.(err.message || "Failed to update pool commission", "error");
     } finally {
       setSavingPoolCommId(null);
+    }
+  };
+
+  const handleToggleAutoLaunch = async () => {
+    const nextEnabled = !autoLaunchConfig.enabled;
+    try {
+      setIsTogglingAutoLaunch(true);
+      const saved = await saveCallPutAutoLaunchConfig(
+        { ...autoDraft, enabled: nextEnabled },
+        adminEmail
+      );
+      setAutoLaunchConfig(saved);
+      setAutoDraft(saved);
+      onTriggerNotification?.(
+        nextEnabled
+          ? `CALL/PUT Pool Auto-Launch ENABLED! Next pool will launch automatically back-to-back.`
+          : `CALL/PUT Pool Auto-Launch PAUSED. Running pools will still settle normally.`,
+        nextEnabled ? "success" : "info"
+      );
+    } catch (err: any) {
+      onTriggerNotification?.(err.message || "Failed to toggle CALL/PUT Auto-Launch", "error");
+    } finally {
+      setIsTogglingAutoLaunch(false);
+    }
+  };
+
+  const handleSaveAutoLaunchSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      setIsSavingAutoLaunch(true);
+      const saved = await saveCallPutAutoLaunchConfig(
+        {
+          ...autoDraft,
+          enabled: autoLaunchConfig.enabled
+        },
+        adminEmail
+      );
+      setAutoLaunchConfig(saved);
+      setAutoDraft(saved);
+      onTriggerNotification?.(
+        `CALL/PUT Auto-Launch settings saved (${saved.rotatePairs ? "Rotating Pairs" : saved.assetPair} • ${saved.fundingDurationSeconds}s join • ${saved.tradeDurationSeconds}s trade).`,
+        "success"
+      );
+    } catch (err: any) {
+      onTriggerNotification?.(err.message || "Failed to save Auto-Launch settings", "error");
+    } finally {
+      setIsSavingAutoLaunch(false);
+    }
+  };
+
+  const handleTriggerNextAutoPoolNow = async () => {
+    if (!autoLaunchConfig.enabled) {
+      onTriggerNotification?.("Enable CALL/PUT Auto-Launch first to spawn the next round.", "error");
+      return;
+    }
+    try {
+      setIsTriggeringNextAuto(true);
+      const res = await triggerServerCallPutAutoLaunchSync(true);
+      if (res.launched) {
+        onTriggerNotification?.(`Auto-Launch spawned new CALL/PUT pool (${res.poolId})!`, "success");
+      } else {
+        onTriggerNotification?.(
+          res.reason === "MAX_WAITING_REACHED"
+            ? "Already 3 waiting CALL/PUT pools open. Let one start before spawning more."
+            : "A CALL/PUT pool is already active or recently launched.",
+          "info"
+        );
+      }
+    } catch {
+      onTriggerNotification?.("Could not trigger next auto-launch pool.", "error");
+    } finally {
+      setIsTriggeringNextAuto(false);
     }
   };
 
@@ -408,6 +530,360 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
             </button>
           </div>
         </div>
+      </div>
+
+      {/* 0B. CALL/PUT POOL AUTO-LAUNCH ENGINE (BACK-TO-BACK CONTINUOUS ROUNDS) */}
+      <div className={`bg-white dark:bg-slate-900 border rounded-3xl p-5 sm:p-6 shadow-sm transition-colors ${
+        autoLaunchConfig.enabled
+          ? "border-emerald-300 dark:border-emerald-800/80"
+          : "border-slate-200 dark:border-slate-800"
+      }`}>
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className={`p-3 rounded-2xl shrink-0 ${
+              autoLaunchConfig.enabled
+                ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400"
+                : "bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
+            }`}>
+              <Repeat className={`h-5 w-5 ${autoLaunchConfig.enabled ? "animate-pulse" : ""}`} />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2 flex-wrap">
+                CALL/PUT Pool Auto-Launch
+                <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-black inline-flex items-center gap-1.5 ${
+                  autoLaunchConfig.enabled
+                    ? "bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300"
+                    : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400"
+                }`}>
+                  <span className={`h-2 w-2 rounded-full ${autoLaunchConfig.enabled ? "bg-emerald-500 animate-pulse" : "bg-slate-400"}`} />
+                  {autoLaunchConfig.enabled
+                    ? `AUTO-LAUNCH ON • Round #${autoLaunchConfig.roundCounter || 0}`
+                    : "AUTO-LAUNCH OFF"}
+                </span>
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Server automatically launches the next CALL/PUT pool right after the previous one finishes (24/7 back-to-back, zero duplicate pools).
+              </p>
+              {autoLaunchConfig.lastLaunchedAt && (
+                <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-1.5 flex-wrap">
+                  <Clock className="h-3 w-3 shrink-0" />
+                  <span>
+                    Last auto-launched: {new Date(autoLaunchConfig.lastLaunchedAt).toLocaleTimeString()} ({autoLaunchConfig.lastLaunchedPoolId})
+                  </span>
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap shrink-0">
+            <button
+              type="button"
+              disabled={isTogglingAutoLaunch}
+              onClick={handleToggleAutoLaunch}
+              className={`px-4 py-2.5 text-xs font-extrabold rounded-xl flex items-center gap-1.5 shadow-sm cursor-pointer transition-all disabled:opacity-50 ${
+                autoLaunchConfig.enabled
+                  ? "bg-rose-600 hover:bg-rose-500 text-white"
+                  : "bg-emerald-600 hover:bg-emerald-500 text-white"
+              }`}
+            >
+              {autoLaunchConfig.enabled ? (
+                <>
+                  <Pause className="h-3.5 w-3.5" />
+                  {isTogglingAutoLaunch ? "Updating..." : "Turn OFF Auto-Launch"}
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5" />
+                  {isTogglingAutoLaunch ? "Starting..." : "Turn ON Auto-Launch"}
+                </>
+              )}
+            </button>
+
+            {autoLaunchConfig.enabled && (
+              <button
+                type="button"
+                disabled={isTriggeringNextAuto}
+                onClick={handleTriggerNextAutoPoolNow}
+                className="px-3.5 py-2.5 bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 shadow-xs cursor-pointer transition-all disabled:opacity-50"
+              >
+                <PlusCircle className="h-3.5 w-3.5" />
+                {isTriggeringNextAuto ? "Launching..." : "Launch Next Now"}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowAutoSettings((v) => !v)}
+              className="px-3 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold rounded-xl flex items-center gap-1 cursor-pointer"
+            >
+              {showAutoSettings ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+              Settings
+            </button>
+          </div>
+        </div>
+
+        {showAutoSettings && (
+          <form onSubmit={handleSaveAutoLaunchSettings} className="mt-5 pt-5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            {/* Launch Mode */}
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                Auto-Launch Timing Mode
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                {([
+                  {
+                    id: "ON_SETTLE" as CallPutAutoLaunchTrigger,
+                    title: "After Pool Ends (1-by-1)",
+                    desc: "Ek pool settle/expire hote hi next aayega"
+                  },
+                  {
+                    id: "ON_LOCK" as CallPutAutoLaunchTrigger,
+                    title: "On Lock (Zero-Gap)",
+                    desc: "Funding lock hote hi next open ho jayega"
+                  }
+                ]).map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => setAutoDraft((d) => ({ ...d, launchTrigger: mode.id }))}
+                    className={`p-2.5 rounded-xl border text-left cursor-pointer transition-all ${
+                      autoDraft.launchTrigger === mode.id
+                        ? "bg-violet-50 dark:bg-violet-950/50 border-violet-500 text-violet-900 dark:text-violet-100"
+                        : "bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400"
+                    }`}
+                  >
+                    <div className="text-xs font-extrabold">{mode.title}</div>
+                    <div className="text-[10px] opacity-80 mt-0.5">{mode.desc}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Asset Pair + Rotate Option */}
+            <div className="sm:col-span-2">
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400">
+                  Trading Pair
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-violet-600 dark:text-violet-400 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoDraft.rotatePairs}
+                    onChange={(e) => setAutoDraft((d) => ({ ...d, rotatePairs: e.target.checked }))}
+                    className="rounded accent-violet-600 cursor-pointer"
+                  />
+                  Auto-Rotate Top Pairs (BTC → EUR → Gold → ETH)
+                </label>
+              </div>
+              <select
+                disabled={autoDraft.rotatePairs}
+                value={autoDraft.assetPair}
+                onChange={(e) => {
+                  const found = POPULAR_TRADING_PAIRS.find((p) => p.pair === e.target.value);
+                  if (found) {
+                    setAutoDraft((d) => ({
+                      ...d,
+                      assetPair: found.pair,
+                      tradingSymbol: found.symbol
+                    }));
+                  }
+                }}
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-slate-100 disabled:opacity-50"
+              >
+                {POPULAR_TRADING_PAIRS.map((p) => (
+                  <option key={p.pair} value={p.pair}>
+                    {p.pair}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Funding Window */}
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                Joining Window (Seconds)
+              </label>
+              <input
+                type="number"
+                min={30}
+                max={86400}
+                value={autoDraft.fundingDurationSeconds}
+                onChange={(e) =>
+                  setAutoDraft((d) => ({
+                    ...d,
+                    fundingDurationSeconds: Math.max(30, Number(e.target.value) || 30)
+                  }))
+                }
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
+              />
+              <div className="flex items-center gap-1 mt-1.5 flex-wrap">
+                {[
+                  { l: "30s", s: 30 },
+                  { l: "1m", s: 60 },
+                  { l: "2m", s: 120 },
+                  { l: "3m", s: 180 },
+                  { l: "5m", s: 300 }
+                ].map((opt) => (
+                  <button
+                    key={opt.l}
+                    type="button"
+                    onClick={() => setAutoDraft((d) => ({ ...d, fundingDurationSeconds: opt.s }))}
+                    className={`px-2 py-0.5 text-[10px] font-bold rounded-md cursor-pointer ${
+                      autoDraft.fundingDurationSeconds === opt.s
+                        ? "bg-indigo-600 text-white"
+                        : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400"
+                    }`}
+                  >
+                    {opt.l}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Live Trade Expiry Duration */}
+            <div>
+              <label className="block text-[11px] font-bold text-indigo-700 dark:text-indigo-400 mb-1">
+                Trade Expiry (After Lock)
+              </label>
+              <div className="grid grid-cols-4 gap-1">
+                {POOL_TRADE_DURATIONS.map((opt) => (
+                  <button
+                    key={opt.seconds}
+                    type="button"
+                    onClick={() => setAutoDraft((d) => ({ ...d, tradeDurationSeconds: opt.seconds }))}
+                    className={`py-2 rounded-xl text-xs font-black border cursor-pointer ${
+                      autoDraft.tradeDurationSeconds === opt.seconds
+                        ? "bg-indigo-600 text-white border-indigo-600"
+                        : "bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Max Pool Cap */}
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                Max Pool Cap (₹)
+              </label>
+              <input
+                type="number"
+                min={50}
+                value={autoDraft.targetAmount}
+                onChange={(e) =>
+                  setAutoDraft((d) => ({ ...d, targetAmount: Number(e.target.value) || 5000 }))
+                }
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            {/* Min Entry */}
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                Min Entry (₹)
+              </label>
+              <input
+                type="number"
+                min={1}
+                value={autoDraft.minContribution}
+                onChange={(e) =>
+                  setAutoDraft((d) => ({ ...d, minContribution: Number(e.target.value) || 10 }))
+                }
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            {/* Max Participants */}
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                Max Participants
+              </label>
+              <input
+                type="number"
+                min={2}
+                max={1000}
+                value={autoDraft.maxParticipants}
+                onChange={(e) =>
+                  setAutoDraft((d) => ({ ...d, maxParticipants: Number(e.target.value) || 50 }))
+                }
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            {/* Commission Rate */}
+            <div>
+              <label className="block text-[11px] font-bold text-violet-700 dark:text-violet-400 mb-1">
+                Platform Commission (%)
+              </label>
+              <input
+                type="number"
+                step="0.5"
+                min={MIN_POOL_COMMISSION_RATE}
+                max={MAX_POOL_COMMISSION_RATE}
+                value={autoDraft.commissionRate}
+                onChange={(e) =>
+                  setAutoDraft((d) => ({ ...d, commissionRate: Number(e.target.value) || 0 }))
+                }
+                className="w-full bg-violet-50/40 dark:bg-violet-950/30 border border-violet-300 dark:border-violet-800 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            {/* Delay Between Pools */}
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                Gap Between Rounds (Sec)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={300}
+                value={autoDraft.delayBetweenPoolsSeconds}
+                onChange={(e) =>
+                  setAutoDraft((d) => ({
+                    ...d,
+                    delayBetweenPoolsSeconds: Math.max(0, Number(e.target.value) || 0)
+                  }))
+                }
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            {/* Risk Level */}
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                Risk Level
+              </label>
+              <select
+                value={autoDraft.riskLevel}
+                onChange={(e) =>
+                  setAutoDraft((d) => ({ ...d, riskLevel: e.target.value as RiskLevel }))
+                }
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
+              >
+                <option value="NO_RISK">No Risk</option>
+                <option value="LOW">Low</option>
+                <option value="MEDIUM">Medium</option>
+                <option value="HIGH">High</option>
+              </select>
+            </div>
+
+            <div className="sm:col-span-2 lg:col-span-4 flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 flex-wrap">
+              <span className="text-[11px] text-slate-500">
+                Winners split <strong className="text-emerald-600 dark:text-emerald-400">{Math.round((100 - normalizeCommissionRate(autoDraft.commissionRate)) * 100) / 100}%</strong> of losing pool • Platform keeps <strong className="text-amber-600 dark:text-amber-400">{normalizeCommissionRate(autoDraft.commissionRate)}%</strong>
+              </span>
+              <button
+                type="submit"
+                disabled={isSavingAutoLaunch}
+                className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {isSavingAutoLaunch ? "Saving..." : "Save Auto-Launch Settings"}
+              </button>
+            </div>
+          </form>
+        )}
       </div>
 
       {/* 1. ACTIVE & WAITING TRADE POOLS (MULTI-POOL CARDS) */}

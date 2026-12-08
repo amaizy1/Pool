@@ -216,6 +216,53 @@ export interface PoolCommissionConfig {
   updatedBy?: string;
 }
 
+export type CallPutAutoLaunchTrigger = "ON_SETTLE" | "ON_LOCK";
+
+export interface CallPutAutoLaunchConfig {
+  enabled: boolean;
+  assetPair: string;
+  tradingSymbol: string;
+  rotatePairs: boolean;
+  rotationPairs: Array<{ pair: string; symbol: string }>;
+  targetAmount: number;
+  minContribution: number;
+  maxParticipants: number;
+  fundingDurationSeconds: number;
+  tradeDurationSeconds: PoolTradeDuration;
+  commissionRate: number;
+  riskLevel: RiskLevel;
+  launchTrigger: CallPutAutoLaunchTrigger;
+  delayBetweenPoolsSeconds: number;
+  roundCounter?: number;
+  lastLaunchedPoolId?: string;
+  lastLaunchedAt?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export const DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG: CallPutAutoLaunchConfig = {
+  enabled: false,
+  assetPair: "BTC / USDT (Bitcoin)",
+  tradingSymbol: "BINANCE:BTCUSDT",
+  rotatePairs: false,
+  rotationPairs: [
+    { pair: "BTC / USDT (Bitcoin)", symbol: "BINANCE:BTCUSDT" },
+    { pair: "EUR / USD (Euro / Dollar)", symbol: "FX:EURUSD" },
+    { pair: "XAU / USD (Gold)", symbol: "OANDA:XAUUSD" },
+    { pair: "ETH / USDT (Ethereum)", symbol: "BINANCE:ETHUSDT" }
+  ],
+  targetAmount: 5000,
+  minContribution: 50,
+  maxParticipants: 50,
+  fundingDurationSeconds: 120,
+  tradeDurationSeconds: 60,
+  commissionRate: 5,
+  riskLevel: "MEDIUM",
+  launchTrigger: "ON_SETTLE",
+  delayBetweenPoolsSeconds: 3,
+  roundCounter: 0
+};
+
 export interface TradeOutcome {
   profitOrLoss: number;
   isProfit: boolean;
@@ -277,6 +324,8 @@ export interface TradePool {
   scheduledExecutionTime?: string; // e.g. "Today at 02:30 PM IST"
   timeframe?: string; // e.g. "30S", "1M", "3M", "5M"
   riskLevel?: RiskLevel; // "NO_RISK" | "LOW" | "MEDIUM" | "HIGH"
+  isAutoLaunched?: boolean;
+  autoLaunchRound?: number;
 }
 
 export const POPULAR_TRADING_PAIRS = [

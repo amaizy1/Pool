@@ -396,6 +396,11 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                 CALL vs PUT POOL
               </span>
             )}
+            {pool.isAutoLaunched && (
+              <span className="bg-emerald-600/15 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40 font-black text-[8.5px] px-1.5 py-0.5 rounded uppercase tracking-wider shrink-0">
+                AUTO{pool.autoLaunchRound ? ` #${pool.autoLaunchRound}` : ""}
+              </span>
+            )}
             <span className="text-xs sm:text-sm font-black text-slate-900 dark:text-slate-100 font-mono truncate">
               {pool.assetPair || "BTC / USDT"}
             </span>

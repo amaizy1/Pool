@@ -402,48 +402,106 @@ export default function App() {
       }).catch(console.warn);
     }
 
-    // 2. Trade pools: Real-time listener for both Admin and Users (includes settled pools for transparent CALL/PUT payout ledger)
-    const poolsQuery = isAdminActive
-      ? query(collection(db, "trade_pools"), limit(100))
-      : query(collection(db, "trade_pools"), limit(60));
+    // 2. Trade pools: Dual real-time listener so newly launched WAITING/ACTIVE pools ALWAYS appear
+    // immediately on the Pool Trading page (never hidden behind old historical pools) AND history loads newest-first.
+    let unsubscribeLivePools: () => void = () => {};
+    let unsubscribeRecentPools: () => void = () => {};
 
-    unsubscribePools = onSnapshot(poolsQuery, (snapshot) => {
-      const poolsList: TradePool[] = [];
-      const now = Date.now();
-      snapshot.forEach((docSnap) => {
-        const poolData = docSnap.data() as TradePool;
-        poolsList.push(poolData);
+    const livePoolsMap = new Map<string, TradePool>();
+    const recentPoolsMap = new Map<string, TradePool>();
 
-        // Server-authoritative lifecycle triggers:
-        // 1) Funding expired -> server locks participants, captures live entry price, starts trade (or refunds if empty/one-sided)
-        // 2) Active trade expired -> server captures verified closing price & settles CALL/PUT WIN, LOSS, or DRAW atomically
-        if (
-          poolData.status === "WAITING" &&
-          poolData.expiresAt &&
-          new Date(poolData.expiresAt).getTime() <= now
-        ) {
-          triggerServerPoolStart(poolData.id).catch((err) => {
-            console.error(`Server pool start trigger error for ${poolData.id}:`, err);
+    const checkPoolLifecycle = (poolData: TradePool, now: number) => {
+      if (
+        poolData.status === "WAITING" &&
+        poolData.expiresAt &&
+        new Date(poolData.expiresAt).getTime() <= now
+      ) {
+        triggerServerPoolStart(poolData.id).catch((err) => {
+          console.error(`Server pool start trigger error for ${poolData.id}:`, err);
+        });
+      } else if (poolData.status === "ACTIVE") {
+        const hasEntry =
+          typeof poolData.entryPrice === "number" &&
+          poolData.entryPrice > 0 &&
+          !!poolData.tradeExpiresAt;
+        if (!hasEntry) {
+          triggerServerPoolStart(poolData.id).catch(() => {});
+        } else if (new Date(poolData.tradeExpiresAt!).getTime() <= now) {
+          triggerServerPoolSettle(poolData.id).catch((err) => {
+            console.error(`Server pool settle trigger error for ${poolData.id}:`, err);
           });
-        } else if (poolData.status === "ACTIVE") {
-          const hasEntry = typeof poolData.entryPrice === "number" && poolData.entryPrice > 0 && !!poolData.tradeExpiresAt;
-          if (!hasEntry) {
-            triggerServerPoolStart(poolData.id).catch(() => {});
-          } else if (new Date(poolData.tradeExpiresAt!).getTime() <= now) {
-            triggerServerPoolSettle(poolData.id).catch((err) => {
-              console.error(`Server pool settle trigger error for ${poolData.id}:`, err);
-            });
-          }
         }
-      });
-      poolsList.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+      }
+    };
+
+    const syncMergedPools = () => {
+      const mergedMap = new Map<string, TradePool>();
+      recentPoolsMap.forEach((p, id) => mergedMap.set(id, p));
+      // Overlay live WAITING/ACTIVE pools so they are guaranteed visible and freshest
+      livePoolsMap.forEach((p, id) => mergedMap.set(id, p));
+
+      const poolsList = Array.from(mergedMap.values());
+      poolsList.sort(
+        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+      );
       setPools(poolsList);
       try {
         localStorage.setItem("cached_pools", JSON.stringify(poolsList));
       } catch {}
-    }, (err) => {
-      console.warn("Trade pools listener notice:", err);
-    });
+    };
+
+    const livePoolsQuery = query(
+      collection(db, "trade_pools"),
+      where("status", "in", ["WAITING", "ACTIVE"]),
+      limit(100)
+    );
+
+    unsubscribeLivePools = onSnapshot(
+      livePoolsQuery,
+      (snapshot) => {
+        livePoolsMap.clear();
+        const now = Date.now();
+        snapshot.forEach((docSnap) => {
+          const poolData = { ...(docSnap.data() as TradePool), id: docSnap.id };
+          livePoolsMap.set(docSnap.id, poolData);
+          checkPoolLifecycle(poolData, now);
+        });
+        syncMergedPools();
+      },
+      (err) => {
+        console.warn("Live trade pools listener notice:", err);
+      }
+    );
+
+    const recentPoolsQuery = query(
+      collection(db, "trade_pools"),
+      orderBy("createdAt", "desc"),
+      limit(isAdminActive ? 100 : 60)
+    );
+
+    unsubscribeRecentPools = onSnapshot(
+      recentPoolsQuery,
+      (snapshot) => {
+        recentPoolsMap.clear();
+        const now = Date.now();
+        snapshot.forEach((docSnap) => {
+          const poolData = { ...(docSnap.data() as TradePool), id: docSnap.id };
+          recentPoolsMap.set(docSnap.id, poolData);
+          if (poolData.status === "WAITING" || poolData.status === "ACTIVE") {
+            checkPoolLifecycle(poolData, now);
+          }
+        });
+        syncMergedPools();
+      },
+      (err) => {
+        console.warn("Recent trade pools listener notice:", err);
+      }
+    );
+
+    unsubscribePools = () => {
+      unsubscribeLivePools();
+      unsubscribeRecentPools();
+    };
 
     // 2b. Local interval check for expired WAITING (funding) and ACTIVE (trade expiry) pools (0 Firestore reads)
     const expiredCheckInterval = setInterval(() => {

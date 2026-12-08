@@ -1366,6 +1366,10 @@ async function refundExpiredPoolAtomic(
     refunded = true;
   });
 
+  if (refunded) {
+    scheduleCallPutAutoLaunchCheck("POOL_REFUNDED");
+  }
+
   return refunded;
 }
 
@@ -1529,6 +1533,9 @@ async function startTradePoolAuthoritative(poolId: string): Promise<PoolStartRes
         console.log(
           `[Server Pool Engine] Pool ${poolId} (${prePool.assetPair}) LOCKED & STARTED | Entry: ${txResult.entryPrice} | Duration: ${txResult.tradeDurationSeconds}s | Expires: ${txResult.tradeExpiresAt}`
         );
+        if (prePool.isCallPutPool) {
+          scheduleCallPutAutoLaunchCheck("POOL_LOCKED");
+        }
       }
 
       return txResult;
@@ -1888,6 +1895,9 @@ async function settleTradePoolAuthoritative(poolId: string): Promise<PoolSettleR
         console.log(
           `[Server Pool Engine] Pool ${poolId} (${prePool.assetPair}) SETTLED -> ${txOutcome.winningSide} | Entry: ${txOutcome.entryPrice} -> Exit: ${txOutcome.exitPrice}`
         );
+        if (prePool.isCallPutPool) {
+          scheduleCallPutAutoLaunchCheck("POOL_SETTLED");
+        }
       }
 
       return txOutcome;
@@ -1962,6 +1972,8 @@ function startRealtimeServerPoolWatcher() {
             scheduledPoolExpiryTimers.delete(id);
           }
         }
+        // If auto-launch is enabled and the required slot just opened up (e.g. admin manually settled/deleted a pool), launch next round
+        scheduleCallPutAutoLaunchCheck("POOL_WATCHER_SNAPSHOT");
       },
       (err) => {
         console.warn("[Server Real-Time Pool Watcher Warning]:", err?.message);
@@ -1972,13 +1984,327 @@ function startRealtimeServerPoolWatcher() {
   }
 }
 
+// ============================================================================
+// SERVER-AUTHORITATIVE CALL/PUT POOL AUTO-LAUNCH ENGINE
+// Runs 24/7 on the server with atomic Firestore transactions (zero duplicates).
+// ============================================================================
+interface ServerCallPutAutoLaunchConfig {
+  enabled: boolean;
+  assetPair: string;
+  tradingSymbol: string;
+  rotatePairs: boolean;
+  rotationPairs: Array<{ pair: string; symbol: string }>;
+  targetAmount: number;
+  minContribution: number;
+  maxParticipants: number;
+  fundingDurationSeconds: number;
+  tradeDurationSeconds: 30 | 60 | 180 | 300;
+  commissionRate: number;
+  riskLevel: "NO_RISK" | "LOW" | "MEDIUM" | "HIGH";
+  launchTrigger: "ON_SETTLE" | "ON_LOCK";
+  delayBetweenPoolsSeconds: number;
+  roundCounter: number;
+  lastLaunchedPoolId?: string;
+  lastLaunchedAt?: string;
+}
+
+const DEFAULT_SERVER_AUTO_LAUNCH_PAIRS = [
+  { pair: "BTC / USDT (Bitcoin)", symbol: "BINANCE:BTCUSDT" },
+  { pair: "EUR / USD (Euro / Dollar)", symbol: "FX:EURUSD" },
+  { pair: "XAU / USD (Gold)", symbol: "OANDA:XAUUSD" },
+  { pair: "ETH / USDT (Ethereum)", symbol: "BINANCE:ETHUSDT" }
+];
+
+let cachedAutoLaunchConfig: ServerCallPutAutoLaunchConfig | null = null;
+let autoLaunchInFlight: Promise<{ ok: boolean; launched?: boolean; poolId?: string; reason?: string }> | null = null;
+let pendingAutoLaunchTimer: ReturnType<typeof setTimeout> | null = null;
+
+function parseServerAutoLaunchConfig(raw: any): ServerCallPutAutoLaunchConfig {
+  const tradeDur = normalizePoolTradeDurationSeconds(raw?.tradeDurationSeconds, "1M");
+  const fundingRaw = Number(raw?.fundingDurationSeconds);
+  const fundingDurationSeconds =
+    Number.isFinite(fundingRaw) && fundingRaw >= 30
+      ? Math.min(86400, Math.round(fundingRaw))
+      : 120;
+  const targetRaw = Number(raw?.targetAmount);
+  const targetAmount = Number.isFinite(targetRaw) && targetRaw >= 50 ? Math.round(targetRaw) : 5000;
+  const minRaw = Number(raw?.minContribution);
+  const minContribution =
+    Number.isFinite(minRaw) && minRaw >= 1 ? Math.min(targetAmount, Math.round(minRaw)) : 50;
+  const maxPartRaw = Number(raw?.maxParticipants);
+  const maxParticipants =
+    Number.isFinite(maxPartRaw) && maxPartRaw >= 2 ? Math.min(1000, Math.round(maxPartRaw)) : 50;
+  const delayRaw = Number(raw?.delayBetweenPoolsSeconds);
+  const delayBetweenPoolsSeconds =
+    Number.isFinite(delayRaw) && delayRaw >= 0 ? Math.min(300, Math.round(delayRaw)) : 3;
+  const riskLevel =
+    raw?.riskLevel === "NO_RISK" ||
+    raw?.riskLevel === "LOW" ||
+    raw?.riskLevel === "MEDIUM" ||
+    raw?.riskLevel === "HIGH"
+      ? raw.riskLevel
+      : "MEDIUM";
+  const launchTrigger = raw?.launchTrigger === "ON_LOCK" ? "ON_LOCK" : "ON_SETTLE";
+  const rotationPairs =
+    Array.isArray(raw?.rotationPairs) && raw.rotationPairs.length > 0
+      ? raw.rotationPairs.filter((p: any) => p && typeof p.pair === "string" && typeof p.symbol === "string")
+      : DEFAULT_SERVER_AUTO_LAUNCH_PAIRS;
+
+  return {
+    enabled: !!raw?.enabled,
+    assetPair:
+      typeof raw?.assetPair === "string" && raw.assetPair.trim()
+        ? raw.assetPair.trim()
+        : "BTC / USDT (Bitcoin)",
+    tradingSymbol:
+      typeof raw?.tradingSymbol === "string" && raw.tradingSymbol.trim()
+        ? raw.tradingSymbol.trim()
+        : "BINANCE:BTCUSDT",
+    rotatePairs: !!raw?.rotatePairs,
+    rotationPairs: rotationPairs.length > 0 ? rotationPairs : DEFAULT_SERVER_AUTO_LAUNCH_PAIRS,
+    targetAmount,
+    minContribution,
+    maxParticipants,
+    fundingDurationSeconds,
+    tradeDurationSeconds: (tradeDur === 30 || tradeDur === 60 || tradeDur === 180 || tradeDur === 300 ? tradeDur : 60),
+    commissionRate: normalizeCommissionRate(raw?.commissionRate ?? DEFAULT_POOL_COMMISSION_RATE),
+    riskLevel,
+    launchTrigger,
+    delayBetweenPoolsSeconds,
+    roundCounter:
+      typeof raw?.roundCounter === "number" && Number.isFinite(raw.roundCounter)
+        ? Math.max(0, Math.floor(raw.roundCounter))
+        : 0,
+    lastLaunchedPoolId: typeof raw?.lastLaunchedPoolId === "string" ? raw.lastLaunchedPoolId : undefined,
+    lastLaunchedAt: typeof raw?.lastLaunchedAt === "string" ? raw.lastLaunchedAt : undefined
+  };
+}
+
+function scheduleCallPutAutoLaunchCheck(reason: string, immediate = false) {
+  if (cachedAutoLaunchConfig && !cachedAutoLaunchConfig.enabled) {
+    if (pendingAutoLaunchTimer) {
+      clearTimeout(pendingAutoLaunchTimer);
+      pendingAutoLaunchTimer = null;
+    }
+    return;
+  }
+
+  const delayMs = immediate
+    ? 0
+    : Math.max(500, (cachedAutoLaunchConfig?.delayBetweenPoolsSeconds ?? 3) * 1000);
+
+  if (pendingAutoLaunchTimer) {
+    clearTimeout(pendingAutoLaunchTimer);
+  }
+  pendingAutoLaunchTimer = setTimeout(() => {
+    pendingAutoLaunchTimer = null;
+    ensureAutoLaunchCallPutPool(reason, immediate).catch(() => {});
+  }, delayMs);
+}
+
+async function ensureAutoLaunchCallPutPool(
+  reason: string,
+  forceImmediate = false
+): Promise<{ ok: boolean; launched?: boolean; poolId?: string; reason?: string }> {
+  if (autoLaunchInFlight) return autoLaunchInFlight;
+
+  const work = (async () => {
+    try {
+      const cfgRef = doc(db, "app_settings", "call_put_auto_launch_config");
+      const cfgSnap = await getDoc(cfgRef);
+      if (!cfgSnap.exists()) {
+        cachedAutoLaunchConfig = parseServerAutoLaunchConfig({ enabled: false });
+        return { ok: true, launched: false, reason: "CONFIG_NOT_SET" };
+      }
+
+      const cfg = parseServerAutoLaunchConfig(cfgSnap.data());
+      cachedAutoLaunchConfig = cfg;
+
+      if (!cfg.enabled) {
+        return { ok: true, launched: false, reason: "DISABLED" };
+      }
+
+      // Check existing live CALL/PUT pools in Firestore
+      const liveQ = query(
+        collection(db, "trade_pools"),
+        where("status", "in", ["WAITING", "ACTIVE"])
+      );
+      const liveSnap = await getDocs(liveQ);
+      let waitingCallPut = 0;
+      let activeCallPut = 0;
+
+      liveSnap.forEach((docSnap) => {
+        const p: any = docSnap.data();
+        if (p && p.isCallPutPool) {
+          if (p.status === "WAITING") waitingCallPut += 1;
+          else if (p.status === "ACTIVE") activeCallPut += 1;
+        }
+      });
+
+      if (!forceImmediate) {
+        if (cfg.launchTrigger === "ON_LOCK") {
+          if (waitingCallPut > 0) {
+            return { ok: true, launched: false, reason: "WAITING_CALL_PUT_EXISTS" };
+          }
+        } else {
+          // Default ON_SETTLE: strictly one CALL/PUT pool at a time (launches next right after previous settles/refunds)
+          if (waitingCallPut > 0 || activeCallPut > 0) {
+            return { ok: true, launched: false, reason: "LIVE_CALL_PUT_EXISTS" };
+          }
+        }
+      } else {
+        // Even on manual "Launch Next Now" click, prevent >3 waiting CALL/PUT pools stacking accidentally
+        if (waitingCallPut >= 3) {
+          return { ok: true, launched: false, reason: "MAX_WAITING_REACHED" };
+        }
+      }
+
+      let launchedPoolId: string | undefined;
+      let launchedExpiresAt: string | undefined;
+      let chosenPairObj = { pair: cfg.assetPair, symbol: cfg.tradingSymbol };
+      let launchRound = cfg.roundCounter + 1;
+
+      await runTransaction(db, async (transaction) => {
+        const freshCfgSnap = await transaction.get(cfgRef);
+        if (!freshCfgSnap.exists()) return;
+        const freshCfg = parseServerAutoLaunchConfig(freshCfgSnap.data());
+        if (!freshCfg.enabled) return;
+
+        // Multi-instance / race duplicate guard: require at least 4s gap unless explicitly forced
+        if (!forceImmediate && freshCfg.lastLaunchedAt) {
+          const elapsed = Date.now() - new Date(freshCfg.lastLaunchedAt).getTime();
+          if (isFinite(elapsed) && elapsed < 4000) {
+            return;
+          }
+        }
+
+        launchRound = freshCfg.roundCounter + 1;
+        if (freshCfg.rotatePairs && freshCfg.rotationPairs.length > 0) {
+          chosenPairObj = freshCfg.rotationPairs[(launchRound - 1) % freshCfg.rotationPairs.length];
+        } else {
+          chosenPairObj = { pair: freshCfg.assetPair, symbol: freshCfg.tradingSymbol };
+        }
+
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const expiresIso = new Date(nowMs + freshCfg.fundingDurationSeconds * 1000).toISOString();
+        const poolId = `pool_${nowMs}`;
+
+        const durationLabel =
+          freshCfg.tradeDurationSeconds === 30
+            ? "30S"
+            : freshCfg.tradeDurationSeconds === 180
+            ? "3M"
+            : freshCfg.tradeDurationSeconds === 300
+            ? "5M"
+            : "1M";
+
+        const expectedReturn = Math.round((100 - freshCfg.commissionRate) * 100) / 100;
+
+        const newPoolDoc = {
+          id: poolId,
+          status: "WAITING",
+          tradeType: "CALL",
+          targetAmount: freshCfg.targetAmount,
+          minContribution: freshCfg.minContribution,
+          maxParticipants: freshCfg.maxParticipants,
+          timeoutSeconds: freshCfg.fundingDurationSeconds,
+          createdAt: nowIso,
+          expiresAt: expiresIso,
+          totalCollected: 0,
+          participantsCount: 0,
+          participants: {},
+          outcome: null,
+          expectedReturn,
+          isFreePool: false,
+          freeRewardAmount: 0,
+          isCallPutPool: true,
+          isAutoLaunched: true,
+          autoLaunchRound: launchRound,
+          commissionRate: freshCfg.commissionRate,
+          callTotal: 0,
+          putTotal: 0,
+          callParticipantsCount: 0,
+          putParticipantsCount: 0,
+          tradeDurationSeconds: freshCfg.tradeDurationSeconds,
+          assetPair: chosenPairObj.pair,
+          tradingSymbol: chosenPairObj.symbol,
+          scheduledExecutionTime: `Auto-Launch Round #${launchRound} (${durationLabel} Live Trade)`,
+          timeframe: durationLabel,
+          riskLevel: freshCfg.riskLevel
+        };
+
+        transaction.set(doc(db, "trade_pools", poolId), newPoolDoc);
+        transaction.set(
+          cfgRef,
+          {
+            roundCounter: launchRound,
+            lastLaunchedPoolId: poolId,
+            lastLaunchedAt: nowIso
+          },
+          { merge: true }
+        );
+
+        launchedPoolId = poolId;
+        launchedExpiresAt = expiresIso;
+      });
+
+      if (launchedPoolId && launchedExpiresAt) {
+        warmPoolLiveFeed(chosenPairObj.symbol, chosenPairObj.pair);
+        scheduleExactPoolFundingExpiry(launchedPoolId, launchedExpiresAt);
+        console.log(
+          `[Server Auto-Launch] CALL/PUT Round #${launchRound} launched (${launchedPoolId}) | Pair: ${chosenPairObj.pair} | Funding: ${cfg.fundingDurationSeconds}s | Expiry: ${cfg.tradeDurationSeconds}s | Trigger: ${reason}`
+        );
+        return { ok: true, launched: true, poolId: launchedPoolId, reason };
+      }
+
+      return { ok: true, launched: false, reason: "SKIPPED_BY_GUARD" };
+    } catch (err: any) {
+      console.error("[Server Auto-Launch Error]:", err?.message);
+      return { ok: false, launched: false, reason: "ERROR" };
+    } finally {
+      autoLaunchInFlight = null;
+    }
+  })();
+
+  autoLaunchInFlight = work;
+  return work;
+}
+
+function startCallPutAutoLaunchConfigWatcher() {
+  try {
+    const cfgRef = doc(db, "app_settings", "call_put_auto_launch_config");
+    onSnapshot(
+      cfgRef,
+      (snap) => {
+        if (snap.exists()) {
+          const prevEnabled = cachedAutoLaunchConfig?.enabled ?? false;
+          cachedAutoLaunchConfig = parseServerAutoLaunchConfig(snap.data());
+          if (cachedAutoLaunchConfig.enabled) {
+            scheduleCallPutAutoLaunchCheck("CONFIG_UPDATED", !prevEnabled);
+          } else if (pendingAutoLaunchTimer) {
+            clearTimeout(pendingAutoLaunchTimer);
+            pendingAutoLaunchTimer = null;
+          }
+        } else {
+          cachedAutoLaunchConfig = parseServerAutoLaunchConfig({ enabled: false });
+        }
+      },
+      (err) => {
+        console.warn("[Server Auto-Launch Config Watcher Warning]:", err?.message);
+      }
+    );
+  } catch (err: any) {
+    console.warn("[Server Auto-Launch Config Watcher Init Warning]:", err?.message);
+  }
+}
+
 async function autoProcessTradePoolsServer() {
   if (isServerPoolSweeperRunning) return;
   isServerPoolSweeperRunning = true;
   try {
     const q = query(collection(db, "trade_pools"), where("status", "in", ["WAITING", "ACTIVE"]));
     const snap = await getDocs(q);
-    if (snap.empty) return;
 
     const now = Date.now();
     const tasks: Promise<any>[] = [];
@@ -2009,6 +2335,9 @@ async function autoProcessTradePoolsServer() {
     if (tasks.length > 0) {
       await Promise.allSettled(tasks);
     }
+
+    // Safety check: if CALL/PUT auto-launch is enabled and no eligible pool is running, launch next round
+    await ensureAutoLaunchCallPutPool("SWEEPER_CHECK");
   } catch (err: any) {
     console.error("[Server Pool Sweeper Error]:", err?.message);
   } finally {
@@ -2017,8 +2346,22 @@ async function autoProcessTradePoolsServer() {
 }
 
 startRealtimeServerPoolWatcher();
+startCallPutAutoLaunchConfigWatcher();
 setTimeout(autoProcessTradePoolsServer, 3000);
 setInterval(autoProcessTradePoolsServer, 15000);
+
+/**
+ * API: Sync / Trigger Server-Authoritative CALL/PUT Auto-Launch Check
+ */
+app.post("/api/pool/auto-launch/sync", async (req, res) => {
+  try {
+    const forceNow = req.body?.forceNow === true;
+    const result = await ensureAutoLaunchCallPutPool(forceNow ? "ADMIN_MANUAL_TRIGGER" : "ADMIN_SYNC", forceNow);
+    return res.status(result.ok ? 200 : 500).json(result);
+  } catch {
+    return res.status(500).json({ ok: false, error: "Failed to sync CALL/PUT auto-launch." });
+  }
+});
 
 /**
  * API: Trigger Server-Authoritative Pool Start (Lock Participants + Capture Live Entry Price)

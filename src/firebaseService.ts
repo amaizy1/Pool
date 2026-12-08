@@ -30,6 +30,9 @@ import {
   WalletTransaction,
   TradeType,
   PoolCommissionConfig,
+  CallPutAutoLaunchConfig,
+  DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG,
+  PoolTradeDuration,
   CallPutSettlementSummary,
   WalletTxType,
   WalletTxStatus,
@@ -211,6 +214,159 @@ export async function updatePoolCommissionRate(
   const safeRate = normalizeCommissionRate(commissionRate);
   const poolRef = doc(db, "trade_pools", poolId);
   await setDoc(poolRef, { commissionRate: safeRate }, { merge: true });
+}
+
+/**
+ * CALL/PUT Pool Auto-Launch Config (Admin-controlled continuous sequential pool launcher)
+ */
+export function normalizeCallPutAutoLaunchConfig(
+  raw?: Partial<CallPutAutoLaunchConfig> | null
+): CallPutAutoLaunchConfig {
+  const base = DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG;
+  const allowedDurations: PoolTradeDuration[] = [30, 60, 180, 300];
+  const rawTradeDur = Number(raw?.tradeDurationSeconds);
+  const tradeDurationSeconds: PoolTradeDuration = allowedDurations.includes(
+    rawTradeDur as PoolTradeDuration
+  )
+    ? (rawTradeDur as PoolTradeDuration)
+    : base.tradeDurationSeconds;
+
+  const fundingRaw = Number(raw?.fundingDurationSeconds);
+  const fundingDurationSeconds =
+    Number.isFinite(fundingRaw) && fundingRaw >= 30
+      ? Math.min(86400, Math.round(fundingRaw))
+      : base.fundingDurationSeconds;
+
+  const targetRaw = Number(raw?.targetAmount);
+  const targetAmount =
+    Number.isFinite(targetRaw) && targetRaw >= 50
+      ? Math.round(targetRaw)
+      : base.targetAmount;
+
+  const minRaw = Number(raw?.minContribution);
+  const minContribution =
+    Number.isFinite(minRaw) && minRaw >= 1
+      ? Math.min(targetAmount, Math.round(minRaw))
+      : base.minContribution;
+
+  const maxPartRaw = Number(raw?.maxParticipants);
+  const maxParticipants =
+    Number.isFinite(maxPartRaw) && maxPartRaw >= 2
+      ? Math.min(1000, Math.round(maxPartRaw))
+      : base.maxParticipants;
+
+  const delayRaw = Number(raw?.delayBetweenPoolsSeconds);
+  const delayBetweenPoolsSeconds =
+    Number.isFinite(delayRaw) && delayRaw >= 0
+      ? Math.min(300, Math.round(delayRaw))
+      : base.delayBetweenPoolsSeconds;
+
+  const riskLevel: RiskLevel =
+    raw?.riskLevel === "NO_RISK" ||
+    raw?.riskLevel === "LOW" ||
+    raw?.riskLevel === "MEDIUM" ||
+    raw?.riskLevel === "HIGH"
+      ? raw.riskLevel
+      : base.riskLevel;
+
+  const launchTrigger = raw?.launchTrigger === "ON_LOCK" ? "ON_LOCK" : "ON_SETTLE";
+
+  const rotationPairs =
+    Array.isArray(raw?.rotationPairs) && raw.rotationPairs.length > 0
+      ? raw.rotationPairs.filter((p) => p && p.pair && p.symbol)
+      : base.rotationPairs;
+
+  return {
+    enabled: !!raw?.enabled,
+    assetPair:
+      typeof raw?.assetPair === "string" && raw.assetPair.trim()
+        ? raw.assetPair.trim()
+        : base.assetPair,
+    tradingSymbol:
+      typeof raw?.tradingSymbol === "string" && raw.tradingSymbol.trim()
+        ? raw.tradingSymbol.trim()
+        : base.tradingSymbol,
+    rotatePairs: !!raw?.rotatePairs,
+    rotationPairs: rotationPairs.length > 0 ? rotationPairs : base.rotationPairs,
+    targetAmount,
+    minContribution,
+    maxParticipants,
+    fundingDurationSeconds,
+    tradeDurationSeconds,
+    commissionRate: normalizeCommissionRate(raw?.commissionRate),
+    riskLevel,
+    launchTrigger,
+    delayBetweenPoolsSeconds,
+    roundCounter:
+      typeof raw?.roundCounter === "number" && Number.isFinite(raw.roundCounter)
+        ? Math.max(0, Math.floor(raw.roundCounter))
+        : 0,
+    ...(raw?.lastLaunchedPoolId ? { lastLaunchedPoolId: raw.lastLaunchedPoolId } : {}),
+    ...(raw?.lastLaunchedAt ? { lastLaunchedAt: raw.lastLaunchedAt } : {}),
+    ...(raw?.updatedAt ? { updatedAt: raw.updatedAt } : {}),
+    ...(raw?.updatedBy ? { updatedBy: raw.updatedBy } : {})
+  };
+}
+
+export function subscribeCallPutAutoLaunchConfig(
+  callback: (config: CallPutAutoLaunchConfig) => void
+): () => void {
+  const ref = doc(db, "app_settings", "call_put_auto_launch_config");
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists()) {
+        callback(normalizeCallPutAutoLaunchConfig(snap.data() as Partial<CallPutAutoLaunchConfig>));
+      } else {
+        callback({ ...DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG });
+      }
+    },
+    () => {
+      callback({ ...DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG });
+    }
+  );
+}
+
+export async function triggerServerCallPutAutoLaunchSync(forceNow = false): Promise<{
+  ok: boolean;
+  launched?: boolean;
+  poolId?: string;
+  reason?: string;
+}> {
+  try {
+    const resp = await fetch("/api/pool/auto-launch/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ forceNow: !!forceNow })
+    });
+    const data = await resp.json().catch(() => ({ ok: false }));
+    return data;
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function saveCallPutAutoLaunchConfig(
+  updates: Partial<CallPutAutoLaunchConfig>,
+  updatedBy?: string
+): Promise<CallPutAutoLaunchConfig> {
+  const ref = doc(db, "app_settings", "call_put_auto_launch_config");
+  const existingSnap = await getDoc(ref).catch(() => null);
+  const existingData = existingSnap?.exists()
+    ? (existingSnap.data() as Partial<CallPutAutoLaunchConfig>)
+    : {};
+  const normalized = normalizeCallPutAutoLaunchConfig({
+    ...existingData,
+    ...updates,
+    updatedAt: new Date().toISOString(),
+    updatedBy: updatedBy || "Admin"
+  });
+  await setDoc(ref, normalized, { merge: true });
+  // Immediately notify server auto-launch engine so first pool launches right away if enabled
+  if (normalized.enabled) {
+    triggerServerCallPutAutoLaunchSync(false).catch(() => {});
+  }
+  return normalized;
 }
 
 /**
