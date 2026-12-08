@@ -30,8 +30,11 @@ import {
   WalletTransaction,
   TradeType,
   PoolCommissionConfig,
+  CallPutAutoLaunchSlot,
   CallPutAutoLaunchConfig,
+  DEFAULT_CALL_PUT_AUTO_LAUNCH_SLOT,
   DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG,
+  DEFAULT_AUTO_LAUNCH_ROTATION_PAIRS,
   PoolTradeDuration,
   CallPutSettlementSummary,
   WalletTxType,
@@ -217,12 +220,13 @@ export async function updatePoolCommissionRate(
 }
 
 /**
- * CALL/PUT Pool Auto-Launch Config (Admin-controlled continuous sequential pool launcher)
+ * CALL/PUT Pool Auto-Launch Config (Multi-slot fixed-entry continuous pool launcher)
  */
-export function normalizeCallPutAutoLaunchConfig(
-  raw?: Partial<CallPutAutoLaunchConfig> | null
-): CallPutAutoLaunchConfig {
-  const base = DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG;
+export function normalizeCallPutAutoLaunchSlot(
+  raw?: Partial<CallPutAutoLaunchSlot> | null,
+  fallbackId?: string
+): CallPutAutoLaunchSlot {
+  const base = DEFAULT_CALL_PUT_AUTO_LAUNCH_SLOT;
   const allowedDurations: PoolTradeDuration[] = [30, 60, 180, 300];
   const rawTradeDur = Number(raw?.tradeDurationSeconds);
   const tradeDurationSeconds: PoolTradeDuration = allowedDurations.includes(
@@ -237,17 +241,11 @@ export function normalizeCallPutAutoLaunchConfig(
       ? Math.min(86400, Math.round(fundingRaw))
       : base.fundingDurationSeconds;
 
-  const targetRaw = Number(raw?.targetAmount);
-  const targetAmount =
-    Number.isFinite(targetRaw) && targetRaw >= 50
-      ? Math.round(targetRaw)
-      : base.targetAmount;
-
-  const minRaw = Number(raw?.minContribution);
-  const minContribution =
-    Number.isFinite(minRaw) && minRaw >= 1
-      ? Math.min(targetAmount, Math.round(minRaw))
-      : base.minContribution;
+  const fixedRaw = Number(raw?.fixedEntryAmount);
+  const fixedEntryAmount =
+    Number.isFinite(fixedRaw) && fixedRaw >= 1
+      ? Math.min(1000000, Math.round(fixedRaw))
+      : base.fixedEntryAmount;
 
   const maxPartRaw = Number(raw?.maxParticipants);
   const maxParticipants =
@@ -274,22 +272,37 @@ export function normalizeCallPutAutoLaunchConfig(
   const rotationPairs =
     Array.isArray(raw?.rotationPairs) && raw.rotationPairs.length > 0
       ? raw.rotationPairs.filter((p) => p && p.pair && p.symbol)
-      : base.rotationPairs;
+      : DEFAULT_AUTO_LAUNCH_ROTATION_PAIRS;
+
+  const id =
+    typeof raw?.id === "string" && raw.id.trim()
+      ? raw.id.trim()
+      : fallbackId || `slot_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+
+  const assetPair =
+    typeof raw?.assetPair === "string" && raw.assetPair.trim()
+      ? raw.assetPair.trim()
+      : base.assetPair;
+
+  const tradingSymbol =
+    typeof raw?.tradingSymbol === "string" && raw.tradingSymbol.trim()
+      ? raw.tradingSymbol.trim()
+      : base.tradingSymbol;
+
+  const name =
+    typeof raw?.name === "string" && raw.name.trim()
+      ? raw.name.trim()
+      : `₹${fixedEntryAmount} CALL/PUT`;
 
   return {
-    enabled: !!raw?.enabled,
-    assetPair:
-      typeof raw?.assetPair === "string" && raw.assetPair.trim()
-        ? raw.assetPair.trim()
-        : base.assetPair,
-    tradingSymbol:
-      typeof raw?.tradingSymbol === "string" && raw.tradingSymbol.trim()
-        ? raw.tradingSymbol.trim()
-        : base.tradingSymbol,
+    id,
+    name,
+    enabled: raw?.enabled !== false,
+    fixedEntryAmount,
+    assetPair,
+    tradingSymbol,
     rotatePairs: !!raw?.rotatePairs,
-    rotationPairs: rotationPairs.length > 0 ? rotationPairs : base.rotationPairs,
-    targetAmount,
-    minContribution,
+    rotationPairs: rotationPairs.length > 0 ? rotationPairs : DEFAULT_AUTO_LAUNCH_ROTATION_PAIRS,
     maxParticipants,
     fundingDurationSeconds,
     tradeDurationSeconds,
@@ -301,6 +314,61 @@ export function normalizeCallPutAutoLaunchConfig(
       typeof raw?.roundCounter === "number" && Number.isFinite(raw.roundCounter)
         ? Math.max(0, Math.floor(raw.roundCounter))
         : 0,
+    ...(raw?.lastLaunchedPoolId ? { lastLaunchedPoolId: raw.lastLaunchedPoolId } : {}),
+    ...(raw?.lastLaunchedAt ? { lastLaunchedAt: raw.lastLaunchedAt } : {})
+  };
+}
+
+export function normalizeCallPutAutoLaunchConfig(
+  raw?: Partial<CallPutAutoLaunchConfig> | null
+): CallPutAutoLaunchConfig {
+  let slots: CallPutAutoLaunchSlot[] = [];
+
+  if (Array.isArray(raw?.slots) && raw.slots.length > 0) {
+    const seen = new Set<string>();
+    slots = raw.slots
+      .slice(0, 12)
+      .map((s, idx) => normalizeCallPutAutoLaunchSlot(s, `slot_${idx + 1}`))
+      .filter((s) => {
+        if (seen.has(s.id)) return false;
+        seen.add(s.id);
+        return true;
+      });
+  } else if (raw && (raw.assetPair || raw.minContribution || raw.fundingDurationSeconds)) {
+    // Migrate legacy single-slot config seamlessly
+    slots = [
+      normalizeCallPutAutoLaunchSlot(
+        {
+          id: "slot_default_50",
+          name: `₹${raw.minContribution || 50} CALL/PUT`,
+          enabled: true,
+          fixedEntryAmount: Number(raw.minContribution) || 50,
+          assetPair: raw.assetPair,
+          tradingSymbol: raw.tradingSymbol,
+          rotatePairs: raw.rotatePairs,
+          rotationPairs: raw.rotationPairs,
+          maxParticipants: raw.maxParticipants,
+          fundingDurationSeconds: raw.fundingDurationSeconds,
+          tradeDurationSeconds: raw.tradeDurationSeconds,
+          commissionRate: raw.commissionRate,
+          riskLevel: raw.riskLevel,
+          launchTrigger: raw.launchTrigger,
+          delayBetweenPoolsSeconds: raw.delayBetweenPoolsSeconds,
+          roundCounter: raw.roundCounter,
+          lastLaunchedPoolId: raw.lastLaunchedPoolId,
+          lastLaunchedAt: raw.lastLaunchedAt
+        },
+        "slot_default_50"
+      )
+    ];
+  } else {
+    slots = [{ ...DEFAULT_CALL_PUT_AUTO_LAUNCH_SLOT }];
+  }
+
+  return {
+    enabled: !!raw?.enabled,
+    slots,
+    roundCounter: slots.reduce((sum, s) => sum + (s.roundCounter || 0), 0),
     ...(raw?.lastLaunchedPoolId ? { lastLaunchedPoolId: raw.lastLaunchedPoolId } : {}),
     ...(raw?.lastLaunchedAt ? { lastLaunchedAt: raw.lastLaunchedAt } : {}),
     ...(raw?.updatedAt ? { updatedAt: raw.updatedAt } : {}),
@@ -327,9 +395,13 @@ export function subscribeCallPutAutoLaunchConfig(
   );
 }
 
-export async function triggerServerCallPutAutoLaunchSync(forceNow = false): Promise<{
+export async function triggerServerCallPutAutoLaunchSync(
+  forceNow = false,
+  slotId?: string
+): Promise<{
   ok: boolean;
   launched?: boolean;
+  launchedCount?: number;
   poolId?: string;
   reason?: string;
 }> {
@@ -337,7 +409,10 @@ export async function triggerServerCallPutAutoLaunchSync(forceNow = false): Prom
     const resp = await fetch("/api/pool/auto-launch/sync", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ forceNow: !!forceNow })
+      body: JSON.stringify({
+        forceNow: !!forceNow,
+        ...(slotId ? { slotId } : {})
+      })
     });
     const data = await resp.json().catch(() => ({ ok: false }));
     return data;
@@ -361,8 +436,7 @@ export async function saveCallPutAutoLaunchConfig(
     updatedAt: new Date().toISOString(),
     updatedBy: updatedBy || "Admin"
   });
-  await setDoc(ref, normalized, { merge: true });
-  // Immediately notify server auto-launch engine so first pool launches right away if enabled
+  await setDoc(ref, normalized);
   if (normalized.enabled) {
     triggerServerCallPutAutoLaunchSync(false).catch(() => {});
   }
@@ -438,12 +512,19 @@ export async function createNewTradePool(
   const finalSchedule = scheduledExecutionTime || (`Auto-Start at Funding Expiry (${durationLabel} Live Trade)`);
   const finalTimeframe = timeframe || durationLabel;
 
+  const fixedEntryAmount = isBattle ? Math.max(1, Math.round(minContribution || 50)) : undefined;
+  const computedTargetAmount = isFreePool
+    ? 0
+    : isBattle
+    ? (fixedEntryAmount! * Math.max(2, maxParticipants))
+    : targetAmount;
+
   const newPool: TradePool = {
     id: poolId,
     status: "WAITING",
     tradeType: finalTradeType,
-    targetAmount: isFreePool ? 0 : targetAmount,
-    minContribution: isFreePool ? 0 : minContribution,
+    targetAmount: computedTargetAmount,
+    minContribution: isFreePool ? 0 : (isBattle ? fixedEntryAmount! : minContribution),
     maxParticipants,
     timeoutSeconds,
     createdAt,
@@ -458,6 +539,7 @@ export async function createNewTradePool(
     ...(isBattle
       ? {
           isCallPutPool: true,
+          fixedEntryAmount,
           commissionRate: safeCommissionRate,
           callTotal: 0,
           putTotal: 0,
@@ -556,17 +638,18 @@ export async function joinTradePool(
       throw new Error("You have already registered for this Free Promo Pool.");
     }
 
-    // 3b. CALL/PUT Battle Pool side validation
+    // 3b. CALL/PUT Battle Pool: STRICT Fixed Entry & Single Entry per User
     let chosenSide: TradeType | undefined = undefined;
     if (pool.isCallPutPool) {
-      const requestedSide: TradeType | undefined = selectedSide || existingParticipant?.side;
+      const fixedEntry = Math.max(1, Number(pool.fixedEntryAmount ?? pool.minContribution ?? 50));
+      if (existingParticipant) {
+        throw new Error(
+          `You have already joined this CALL/PUT pool on the ${existingParticipant.side || "CALL"} side (Fixed Entry ₹${fixedEntry}).`
+        );
+      }
+      const requestedSide: TradeType | undefined = selectedSide;
       if (requestedSide !== "CALL" && requestedSide !== "PUT") {
         throw new Error("Please select either CALL (UP) or PUT (DOWN) side before joining this pool.");
-      }
-      if (existingParticipant?.side && existingParticipant.side !== requestedSide) {
-        throw new Error(
-          `You already joined the ${existingParticipant.side} side in this pool. You can add more funds to ${existingParticipant.side}, but cannot bet both sides in the same pool.`
-        );
       }
       chosenSide = requestedSide;
     }
@@ -580,6 +663,16 @@ export async function joinTradePool(
     let actualAmount = amount;
     if (pool.isFreePool) {
       actualAmount = 0;
+    } else if (pool.isCallPutPool) {
+      const fixedEntry = Math.max(1, Number(pool.fixedEntryAmount ?? pool.minContribution ?? 50));
+      if (!Number.isFinite(amount) || Math.abs(amount - fixedEntry) > 0.01) {
+        throw new Error(`This CALL/PUT pool requires an exact Fixed Entry of ₹${fixedEntry}.`);
+      }
+      actualAmount = fixedEntry;
+      const availBal = user.availableBalance ?? user.balance ?? 0;
+      if (availBal < actualAmount) {
+        throw new Error(`Insufficient Available Balance! You have ₹${availBal.toFixed(2)}, but Fixed Entry is ₹${actualAmount}.`);
+      }
     } else {
       if (!Number.isFinite(amount) || amount <= 0) {
         throw new Error("Please enter a valid investment amount greater than ₹0.");
@@ -4063,6 +4156,120 @@ export function enqueueUserWalletAction<T>(userId: string, task: () => Promise<T
   return nextPromise;
 }
 
+export interface ServerSoloTradePlaceResult {
+  tradeId: string;
+  trade?: SoloTrade;
+  newAvailableBalance?: number;
+}
+
+/**
+ * Server-Authoritative Solo Trade Execution:
+ * Sends the order to POST /api/solo/place so the backend locks a verified fresh
+ * live market entryPrice and authoritative server timestamps (independent of
+ * Android/browser chart pauses or device clock drift).
+ */
+export async function placeSoloTradeOnServer(
+  userId: string,
+  tradeType: SoloTradeType,
+  stake: number,
+  fallbackEntryPrice: number,
+  durationSeconds: number,
+  assetPair: string,
+  tradingSymbol: string,
+  customPayoutPercentage?: number,
+  clientStartTimeISO?: string,
+  clientEndTimeISO?: string,
+  drawRuleParam?: "REFUND" | "LOSS",
+  customTradeId?: string
+): Promise<ServerSoloTradePlaceResult> {
+  if (customTradeId) {
+    tradeIdToUserIdMap.set(customTradeId, userId);
+  }
+  return enqueueUserWalletAction(userId, async () => {
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      throw new Error("⚠️ Internet Disconnected: Cannot place trade while offline. Please check your internet connection.");
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 9000);
+      let resp: Response;
+      try {
+        resp = await fetch("/api/solo/place", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            userId,
+            tradeType,
+            stake,
+            durationSeconds,
+            assetPair,
+            tradingSymbol,
+            payoutPercentage: customPayoutPercentage,
+            drawRule: drawRuleParam || "REFUND",
+            tradeId: customTradeId
+          })
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
+
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.ok && data?.trade?.id) {
+        if (typeof data.newAvailableBalance === "number") {
+          autoRejectInsufficientWithdrawals(userId, data.newAvailableBalance).catch(() => {});
+        }
+        return {
+          tradeId: String(data.trade.id),
+          trade: data.trade as SoloTrade,
+          newAvailableBalance:
+            typeof data.newAvailableBalance === "number" ? data.newAvailableBalance : undefined
+        };
+      }
+
+      // Definitive business rejection from server (insufficient balance, unverified mobile, blocked, bad input)
+      if (resp.status >= 400 && resp.status < 500 && data?.error) {
+        throw new Error(String(data.error));
+      }
+      if (resp.status === 503 && data?.error) {
+        throw new Error(String(data.error));
+      }
+    } catch (serverErr: any) {
+      const msg = String(serverErr?.message || "");
+      // Propagate real user/validation errors directly — do NOT bypass server rules
+      if (
+        msg.includes("Insufficient") ||
+        msg.includes("Mobile Verification") ||
+        msg.includes("restricted") ||
+        msg.includes("not found") ||
+        msg.includes("Internet Disconnected") ||
+        msg.includes("Live server market price")
+      ) {
+        throw serverErr;
+      }
+      console.warn("[Server Solo Place Fallback]:", msg);
+    }
+
+    // Fallback only if server endpoint is unreachable (network proxy hiccup)
+    const fallbackId = await executeSoloTradePlacement(
+      userId,
+      tradeType,
+      stake,
+      fallbackEntryPrice,
+      durationSeconds,
+      assetPair,
+      tradingSymbol,
+      customPayoutPercentage,
+      clientStartTimeISO,
+      clientEndTimeISO,
+      drawRuleParam,
+      customTradeId
+    );
+    return { tradeId: fallbackId };
+  });
+}
+
 export async function placeSoloTrade(
   userId: string,
   tradeType: SoloTradeType,
@@ -4077,25 +4284,21 @@ export async function placeSoloTrade(
   drawRuleParam?: "REFUND" | "LOSS",
   customTradeId?: string
 ): Promise<string> {
-  if (customTradeId) {
-    tradeIdToUserIdMap.set(customTradeId, userId);
-  }
-  return enqueueUserWalletAction(userId, () =>
-    executeSoloTradePlacement(
-      userId,
-      tradeType,
-      stake,
-      entryPrice,
-      durationSeconds,
-      assetPair,
-      tradingSymbol,
-      customPayoutPercentage,
-      clientStartTimeISO,
-      clientEndTimeISO,
-      drawRuleParam,
-      customTradeId
-    )
+  const res = await placeSoloTradeOnServer(
+    userId,
+    tradeType,
+    stake,
+    entryPrice,
+    durationSeconds,
+    assetPair,
+    tradingSymbol,
+    customPayoutPercentage,
+    clientStartTimeISO,
+    clientEndTimeISO,
+    drawRuleParam,
+    customTradeId
   );
+  return res.tradeId;
 }
 
 async function executeSoloTradePlacement(

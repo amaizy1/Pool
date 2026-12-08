@@ -39,7 +39,7 @@ import {
   isAssetMarketOpen,
   MarketScheduleStatus
 } from "../services/livePriceService";
-import { placeSoloTrade, requestServerSoloTradeSettlement, subscribeUserSoloTrades, saveSoloTradingConfig, sanitizeErrorMessage } from "../firebaseService";
+import { placeSoloTradeOnServer, requestServerSoloTradeSettlement, subscribeUserSoloTrades, saveSoloTradingConfig, sanitizeErrorMessage } from "../firebaseService";
 import { QuotexProChart } from "./QuotexProChart";
 import { LiveCandlePatternController } from "./LiveCandlePatternController";
 
@@ -709,8 +709,8 @@ export const SoloTradingEngine: React.FC<SoloTradingEngineProps> = ({
       );
     }
 
-    // Fire atomic trade placement to Firestore with exact deterministicTradeId
-    placeSoloTrade(
+    // Execute trade strictly on the server so entryPrice & expiry timestamps come from verified live server feed
+    placeSoloTradeOnServer(
       currentUser.id,
       targetType,
       parsedStake,
@@ -724,9 +724,36 @@ export const SoloTradingEngine: React.FC<SoloTradingEngineProps> = ({
       selectedDrawRule,
       deterministicTradeId
     )
-      .then(() => {
+      .then((serverRes) => {
         inFlightOperationsRef.current = Math.max(0, inFlightOperationsRef.current - 1);
         lastInFlightActionTimeRef.current = Date.now();
+
+        if (serverRes?.trade) {
+          const authTrade = serverRes.trade;
+          setUserTrades((prev) =>
+            prev.map((t) => (t.id === deterministicTradeId ? { ...t, ...authTrade } : t))
+          );
+          try {
+            const existing = localStorage.getItem(`solo_trades_${currentUser.id}`);
+            const parsed: SoloTrade[] = existing ? JSON.parse(existing) : [];
+            const updated = parsed.map((t) =>
+              t.id === deterministicTradeId ? { ...t, ...authTrade } : t
+            );
+            localStorage.setItem(`solo_trades_${currentUser.id}`, JSON.stringify(updated));
+          } catch {}
+        }
+
+        if (typeof serverRes?.newAvailableBalance === "number") {
+          liveBalanceRef.current = serverRes.newAvailableBalance;
+          setLocalLiveBalance(serverRes.newAvailableBalance);
+          if (currentUser && onUpdateProfile) {
+            onUpdateProfile({
+              ...currentUser,
+              availableBalance: serverRes.newAvailableBalance,
+              balance: serverRes.newAvailableBalance
+            });
+          }
+        }
       })
       .catch((err: any) => {
         inFlightOperationsRef.current = Math.max(0, inFlightOperationsRef.current - 1);

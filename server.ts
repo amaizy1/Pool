@@ -99,41 +99,56 @@ function setServerPrice(symbol: string, price: number) {
   serverLivePrices[clean] = { price, timestamp: now };
 }
 
-function getServerPrice(symbolOrPair: string): number | null {
+function getServerPriceEntry(symbolOrPair: string): { price: number; timestamp: number } | null {
   if (!symbolOrPair) return null;
   const upper = symbolOrPair.toUpperCase().trim();
-  const clean = upper.replace(/^(BINANCE:|OANDA:|FX:|TVC:|CURRENCYCOM:)/, "").replace(/[^A-Z0-9]/g, "");
+  const clean = upper.replace(/^(BINANCE:|OANDA:|FX:|TVC:|CURRENCYCOM:|FX_IDC:|NSE:|CAPITALCOM:|DERIV:)/, "").replace(/[^A-Z0-9]/g, "");
 
   // 1. Direct match
-  if (serverLivePrices[upper]) return serverLivePrices[upper].price;
-  if (serverLivePrices[clean]) return serverLivePrices[clean].price;
+  if (serverLivePrices[upper] && serverLivePrices[upper].price > 0) return serverLivePrices[upper];
+  if (serverLivePrices[clean] && serverLivePrices[clean].price > 0) return serverLivePrices[clean];
 
   // 2. Metals & Commodities explicit checks
   if (clean.includes("XAU") || clean.includes("GOLD")) {
-    const goldP = serverLivePrices["OANDA:XAUUSD"]?.price || serverLivePrices["GOLD"]?.price || serverLivePrices["XAUUSD"]?.price || serverLivePrices["frxXAUUSD"]?.price;
-    if (goldP && goldP > 0) return goldP;
+    const e = serverLivePrices["OANDA:XAUUSD"] || serverLivePrices["GOLD"] || serverLivePrices["XAUUSD"] || serverLivePrices["frxXAUUSD"];
+    if (e && e.price > 0) return e;
   }
   if (clean.includes("XAG") || clean.includes("SILVER")) {
-    const silverP = serverLivePrices["TVC:SILVER"]?.price || serverLivePrices["SILVER"]?.price || serverLivePrices["XAGUSD"]?.price || serverLivePrices["frxXAGUSD"]?.price;
-    if (silverP && silverP > 0) return silverP;
+    const e = serverLivePrices["TVC:SILVER"] || serverLivePrices["SILVER"] || serverLivePrices["XAGUSD"] || serverLivePrices["frxXAGUSD"];
+    if (e && e.price > 0) return e;
   }
   if (clean.includes("XPT") || clean.includes("PLATINUM")) {
-    const ptP = serverLivePrices["OANDA:XPTUSD"]?.price || serverLivePrices["PLATINUM"]?.price || serverLivePrices["XPTUSD"]?.price || serverLivePrices["frxXPTUSD"]?.price;
-    if (ptP && ptP > 0) return ptP;
+    const e = serverLivePrices["OANDA:XPTUSD"] || serverLivePrices["PLATINUM"] || serverLivePrices["XPTUSD"] || serverLivePrices["frxXPTUSD"];
+    if (e && e.price > 0) return e;
   }
   if (clean.includes("USOIL") || clean.includes("CRUDE") || clean.includes("OIL")) {
-    const oilP = serverLivePrices["TVC:USOIL"]?.price || serverLivePrices["USOIL"]?.price || serverLivePrices["frxOIL"]?.price;
-    if (oilP && oilP > 0) return oilP;
+    const e = serverLivePrices["TVC:USOIL"] || serverLivePrices["USOIL"] || serverLivePrices["frxOIL"];
+    if (e && e.price > 0) return e;
   }
 
-  // 3. Check variants
+  // 3. Check variants (prefer freshest matching entry)
+  let best: { price: number; timestamp: number } | null = null;
   for (const [k, v] of Object.entries(serverLivePrices)) {
-    const kClean = k.replace(/^(BINANCE:|OANDA:|FX:|TVC:|CURRENCYCOM:)/, "").replace(/[^A-Z0-9]/g, "");
+    if (!v || !(v.price > 0)) continue;
+    const kClean = k.replace(/^(BINANCE:|OANDA:|FX:|TVC:|CURRENCYCOM:|FX_IDC:|NSE:|CAPITALCOM:|DERIV:)/, "").replace(/[^A-Z0-9]/g, "");
     if (kClean === clean || k === upper || (clean.length > 3 && kClean.includes(clean)) || (kClean.length > 3 && clean.includes(kClean))) {
-      return v.price;
+      if (!best || v.timestamp > best.timestamp) {
+        best = v;
+      }
     }
   }
-  return null;
+  return best;
+}
+
+function getServerPrice(symbolOrPair: string): number | null {
+  const entry = getServerPriceEntry(symbolOrPair);
+  return entry ? entry.price : null;
+}
+
+function getServerPriceWithAge(symbolOrPair: string): { price: number; ageMs: number } | null {
+  const entry = getServerPriceEntry(symbolOrPair);
+  if (!entry) return null;
+  return { price: entry.price, ageMs: Math.max(0, Date.now() - entry.timestamp) };
 }
 
 // =========================================================================
@@ -278,13 +293,84 @@ function startServerBinanceWS() {
   }
 }
 
-// Liveness watchdog for Binance WS (auto-reconnects if silent > 30s)
+// Liveness watchdog for Binance WS (auto-reconnects if silent > 20s or dropped)
 setInterval(() => {
-  if (serverBinanceWs && serverBinanceWs.readyState === WebSocket.OPEN && Date.now() - lastBinanceWsMessageMs > 30000) {
-    console.warn("[Server Binance WS Watchdog] Stream silent > 30s, reconnecting...");
+  const silentMs = Date.now() - lastBinanceWsMessageMs;
+  if (serverBinanceWs && serverBinanceWs.readyState === WebSocket.OPEN && silentMs > 20000) {
+    console.warn("[Server Binance WS Watchdog] Stream silent > 20s, reconnecting...");
     try { serverBinanceWs.terminate(); } catch (_) {}
+  } else if (!serverBinanceWs && silentMs > 15000) {
+    startServerBinanceWS();
   }
-}, 15000);
+}, 10000);
+
+// Continuous REST fallback heartbeat for Crypto when WS is silent > 5s (prevents chart freezes & false DRAWs on Cloud Run)
+let cryptoRestFallbackRunning = false;
+async function fetchLiveCryptoSpotPriceRest(cleanSym: string): Promise<number | null> {
+  if (!/^[A-Z0-9]{4,14}USDT$/.test(cleanSym)) return null;
+  const endpoints = [
+    `https://data-api.binance.vision/api/v3/ticker/price?symbol=${encodeURIComponent(cleanSym)}`,
+    `https://api.binance.com/api/v3/ticker/price?symbol=${encodeURIComponent(cleanSym)}`,
+    `https://api.binance.us/api/v3/ticker/price?symbol=${encodeURIComponent(cleanSym)}`
+  ];
+  for (const url of endpoints) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 2000);
+    try {
+      const resp = await fetch(url, { signal: controller.signal });
+      if (resp.ok) {
+        const data: any = await resp.json();
+        const parsed = parseFloat(data?.price);
+        if (isFinite(parsed) && parsed > 0) {
+          const nowMs = Date.now();
+          setServerPrice(`BINANCE:${cleanSym}`, parsed);
+          setServerPrice(cleanSym, parsed);
+          emitServerTickIfFresh(cleanSym, parsed, nowMs);
+          return parsed;
+        }
+      }
+    } catch {
+      // Try next allowlisted host
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+  return null;
+}
+
+setInterval(async () => {
+  if (cryptoRestFallbackRunning) return;
+  if (Date.now() - lastBinanceWsMessageMs < 5500) return; // WS is healthy & fresh
+  cryptoRestFallbackRunning = true;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 2500);
+  try {
+    const syms = Array.from(serverBinanceSubscribed).map((s) => s.toUpperCase());
+    if (syms.length === 0) return;
+    const url = `https://data-api.binance.vision/api/v3/ticker/price?symbols=${encodeURIComponent(JSON.stringify(syms))}`;
+    const resp = await fetch(url, { signal: controller.signal });
+    if (resp.ok) {
+      const rows: any = await resp.json();
+      if (Array.isArray(rows)) {
+        const nowMs = Date.now();
+        for (const row of rows) {
+          const sym = typeof row?.symbol === "string" ? row.symbol.toUpperCase() : "";
+          const price = parseFloat(row?.price);
+          if (sym && isFinite(price) && price > 0) {
+            setServerPrice(`BINANCE:${sym}`, price);
+            setServerPrice(sym, price);
+            emitServerTickIfFresh(sym, price, nowMs);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore transient REST error
+  } finally {
+    clearTimeout(timeoutId);
+    cryptoRestFallbackRunning = false;
+  }
+}, 2500);
 
 // Start Server-Side TradingView Real-Time Tick Streamer (Every sub-second interbank tick!)
 let serverTradingViewWs: WebSocket | null = null;
@@ -798,54 +884,37 @@ interface AuthoritativeSettleResult {
 const serverSettlingPromises = new Map<string, Promise<AuthoritativeSettleResult>>();
 let isServerSettlerRunning = false;
 
+const MAX_FRESH_SERVER_PRICE_AGE_MS = 6000;
+
 async function resolveAuthoritativeServerExitPrice(
   tradingSymbol?: string,
   assetPair?: string
 ): Promise<number | null> {
-  // 1. Live Server WS Cache (Binance @trade/@bookTicker & Deriv WS — 0ms)
-  const fromWs =
-    (tradingSymbol ? getServerPrice(tradingSymbol) : null) ||
-    (assetPair ? getServerPrice(assetPair) : null);
-  if (typeof fromWs === "number" && isFinite(fromWs) && fromWs > 0) {
-    return fromWs;
-  }
-
-  // 2. Server Forex / Commodities Rate Cache
   const cleanSym = (tradingSymbol || assetPair || "")
     .toUpperCase()
-    .replace(/^(FX:|OANDA:|TVC:|BINANCE:|CAPITALCOM:|CURRENCYCOM:|DERIV:)/, "")
+    .replace(/^(FX:|OANDA:|TVC:|BINANCE:|CAPITALCOM:|CURRENCYCOM:|FX_IDC:|NSE:|DERIV:)/, "")
     .replace(/[^A-Z0-9]/g, "");
 
-  const fromForex = cachedForexRates[cleanSym] || (assetPair ? cachedForexRates[assetPair] : null);
-  if (typeof fromForex === "number" && isFinite(fromForex) && fromForex > 0) {
-    return fromForex;
+  // 1. Live Server WS Cache — ONLY accept directly if genuinely FRESH (<= 6 seconds old)!
+  // Prevents frozen/stale WS cache from ever causing false DRAW outcomes.
+  const wsPrimary = tradingSymbol ? getServerPriceWithAge(tradingSymbol) : null;
+  if (wsPrimary && wsPrimary.price > 0 && wsPrimary.ageMs <= MAX_FRESH_SERVER_PRICE_AGE_MS) {
+    return wsPrimary.price;
+  }
+  const wsSecondary = assetPair ? getServerPriceWithAge(assetPair) : null;
+  if (wsSecondary && wsSecondary.price > 0 && wsSecondary.ageMs <= MAX_FRESH_SERVER_PRICE_AGE_MS) {
+    return wsSecondary.price;
   }
 
-  // 3. Direct Server-Side Spot Fetch for USDT Crypto Pairs (hardened allowlisted host)
+  // 2. Direct Fresh Server-Side Spot Fetch for USDT Crypto Pairs (Binance Vision global endpoint -> Binance -> Binance US)
   if (/^[A-Z0-9]{4,14}USDT$/.test(cleanSym)) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 2000);
-    try {
-      const resp = await fetch(
-        `https://api.binance.com/api/v3/ticker/price?symbol=${encodeURIComponent(cleanSym)}`,
-        { signal: controller.signal }
-      );
-      if (resp.ok) {
-        const data: any = await resp.json();
-        const parsed = parseFloat(data?.price);
-        if (isFinite(parsed) && parsed > 0) {
-          setServerPrice(cleanSym, parsed);
-          return parsed;
-        }
-      }
-    } catch {
-      // Fallback gracefully if upstream REST times out
-    } finally {
-      clearTimeout(timeoutId);
+    const freshSpot = await fetchLiveCryptoSpotPriceRest(cleanSym);
+    if (typeof freshSpot === "number" && isFinite(freshSpot) && freshSpot > 0) {
+      return freshSpot;
     }
   }
 
-  // 4. On-demand Forex/Metals refresh if cache is cold (e.g., right after server restart)
+  // 3. On-demand Fresh Forex / Metals / Indices refresh via TradingView Scanner API when WS cache is stale or cold
   if (!/USDT$/.test(cleanSym)) {
     try {
       await updateOfficialTradingViewQuotes();
@@ -858,8 +927,18 @@ async function resolveAuthoritativeServerExitPrice(
         return refreshed;
       }
     } catch {
-      // Ignore refresh failure
+      // Fall through to last-known cache only if live refresh failed
     }
+  }
+
+  // 4. Last-resort fallback to last known server quote if all upstream live fetches temporarily failed
+  const fallbackWs = wsPrimary?.price || wsSecondary?.price || null;
+  if (typeof fallbackWs === "number" && isFinite(fallbackWs) && fallbackWs > 0) {
+    return fallbackWs;
+  }
+  const fromForex = cachedForexRates[cleanSym] || (assetPair ? cachedForexRates[assetPair] : null);
+  if (typeof fromForex === "number" && isFinite(fromForex) && fromForex > 0) {
+    return fromForex;
   }
 
   return null;
@@ -1160,6 +1239,190 @@ async function autoSettleExpiredSoloTradesServer() {
 startRealtimeServerTradeWatcher();
 setTimeout(autoSettleExpiredSoloTradesServer, 2000);
 setInterval(autoSettleExpiredSoloTradesServer, 15000);
+
+/**
+ * API: Server-Authoritative Solo Trade Placement
+ * Locks a verified fresh server-side live entryPrice and server timestamps so trades NEVER depend
+ * on the Android/browser device chart state or clock.
+ */
+app.post("/api/solo/place", async (req, res) => {
+  try {
+    const rawUserId = req.body?.userId;
+    const rawTradeType = req.body?.tradeType;
+    const rawStake = Number(req.body?.stake);
+    const rawDuration = Number(req.body?.durationSeconds);
+    const rawAssetPair = typeof req.body?.assetPair === "string" ? req.body.assetPair.trim() : "";
+    const rawTradingSymbol = typeof req.body?.tradingSymbol === "string" ? req.body.tradingSymbol.trim() : "";
+    const rawPayoutPct = Number(req.body?.payoutPercentage);
+    const rawDrawRule = req.body?.drawRule === "LOSS" ? "LOSS" : "REFUND";
+    const rawTradeId = typeof req.body?.tradeId === "string" ? req.body.tradeId.trim() : "";
+
+    if (typeof rawUserId !== "string" || !/^[A-Za-z0-9_-]{3,128}$/.test(rawUserId.trim())) {
+      return res.status(400).json({ ok: false, error: "Valid userId is required." });
+    }
+    if (rawTradeType !== "CALL" && rawTradeType !== "PUT") {
+      return res.status(400).json({ ok: false, error: "Valid tradeType (CALL or PUT) is required." });
+    }
+    if (!Number.isFinite(rawStake) || rawStake <= 0 || rawStake > 10000000) {
+      return res.status(400).json({ ok: false, error: "Valid positive stake is required." });
+    }
+    if (!Number.isFinite(rawDuration) || rawDuration < 5 || rawDuration > 3600) {
+      return res.status(400).json({ ok: false, error: "Valid durationSeconds (5-3600) is required." });
+    }
+    if (!rawTradingSymbol || rawTradingSymbol.length > 64) {
+      return res.status(400).json({ ok: false, error: "Valid tradingSymbol is required." });
+    }
+
+    const userId = rawUserId.trim();
+    const stake = Math.round(rawStake * 100) / 100;
+    const durationSeconds = Math.round(rawDuration);
+    const payoutPercentage =
+      Number.isFinite(rawPayoutPct) && rawPayoutPct >= 1 && rawPayoutPct <= 200 ? rawPayoutPct : 85;
+    const assetPair = rawAssetPair || rawTradingSymbol;
+    const tradeId =
+      rawTradeId && /^[A-Za-z0-9_-]{6,128}$/.test(rawTradeId)
+        ? rawTradeId
+        : `solo_tx_${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
+
+    // Warm server feed and capture verified FRESH live market price strictly on server
+    warmPoolLiveFeed(rawTradingSymbol, assetPair);
+    const liveEntryPrice = await resolveAuthoritativeServerExitPrice(rawTradingSymbol, assetPair);
+    if (typeof liveEntryPrice !== "number" || !isFinite(liveEntryPrice) || liveEntryPrice <= 0) {
+      return res.status(503).json({
+        ok: false,
+        error: "Live server market price is syncing. Please try again in a moment."
+      });
+    }
+
+    const userRef = doc(db, "users", userId);
+    const tradeRef = doc(db, "solo_trades", tradeId);
+    const txId = `tx_solo_inv_${tradeId.replace(/^solo_tx_/, "")}`;
+    const txRef = doc(db, "wallet_transactions", txId);
+
+    let createdTrade: any = null;
+    let newAvailableBalance = 0;
+    let newLockedBalance = 0;
+
+    await runTransaction(db, async (transaction) => {
+      const existingTradeSnap = await transaction.get(tradeRef);
+      if (existingTradeSnap.exists()) {
+        createdTrade = existingTradeSnap.data();
+        const uSnapExisting = await transaction.get(userRef);
+        if (uSnapExisting.exists()) {
+          const uEx: any = uSnapExisting.data();
+          newAvailableBalance = Number(uEx.availableBalance ?? uEx.balance ?? 0);
+          newLockedBalance = Number(uEx.lockedBalance ?? 0);
+        }
+        return;
+      }
+
+      const userSnap = await transaction.get(userRef);
+      if (!userSnap.exists()) {
+        throw new Error("USER_NOT_FOUND");
+      }
+      const user: any = userSnap.data();
+      if (user.isBlocked) {
+        throw new Error("ACCOUNT_BLOCKED");
+      }
+      if (!(user.mobileVerified === true && user.verificationStatus === "approved")) {
+        throw new Error("MOBILE_UNVERIFIED");
+      }
+
+      const currentAvail = Number(user.availableBalance ?? user.balance ?? 0);
+      const currentTotal = Number(user.balance ?? currentAvail);
+      const currentLocked = Number(user.lockedBalance ?? 0);
+      if (currentAvail < stake) {
+        throw new Error(`INSUFFICIENT_BALANCE:${currentAvail.toFixed(2)}`);
+      }
+
+      newAvailableBalance = Math.max(0, Math.round((currentAvail - stake) * 100) / 100);
+      newLockedBalance = Math.max(0, Math.round(currentLocked * 100) / 100);
+      const nextTotal = Math.max(0, Math.round((currentTotal - stake) * 100) / 100);
+
+      const nowMs = Date.now();
+      const startTimeIso = new Date(nowMs).toISOString();
+      const endTimeIso = new Date(nowMs + durationSeconds * 1000).toISOString();
+      const expectedPayout = Math.round((stake + (stake * payoutPercentage) / 100) * 100) / 100;
+
+      createdTrade = {
+        id: tradeId,
+        userId,
+        userEmail: user.email || "",
+        userName: user.name || (user.email ? user.email.split("@")[0] : "Trader"),
+        tradeType: rawTradeType,
+        stake,
+        entryPrice: liveEntryPrice,
+        exitPrice: null,
+        payoutPercentage,
+        expectedPayout,
+        profitOrLoss: null,
+        startTime: startTimeIso,
+        endTime: endTimeIso,
+        durationSeconds,
+        status: "RUNNING",
+        assetPair,
+        tradingSymbol: rawTradingSymbol,
+        drawRule: rawDrawRule,
+        txId
+      };
+
+      transaction.update(userRef, {
+        availableBalance: newAvailableBalance,
+        balance: nextTotal
+      });
+
+      transaction.set(tradeRef, createdTrade);
+      transaction.set(txRef, {
+        id: txId,
+        userId,
+        userEmail: user.email || "",
+        userName: user.name || "Trader",
+        type: "TRADE_INVEST",
+        amount: stake,
+        status: "APPROVED",
+        createdAt: startTimeIso,
+        balanceBefore: currentAvail,
+        balanceAfter: newAvailableBalance,
+        referenceId: tradeId,
+        txDetails: `Solo Option (${rawTradeType}): ${assetPair} @ ${liveEntryPrice} [Server]`
+      });
+    });
+
+    if (createdTrade && createdTrade.endTime) {
+      scheduleExactServerExpiry(tradeId, createdTrade.endTime);
+    }
+
+    return res.status(200).json({
+      ok: true,
+      trade: createdTrade,
+      newAvailableBalance,
+      newLockedBalance
+    });
+  } catch (err: any) {
+    const msg = String(err?.message || "");
+    if (msg === "USER_NOT_FOUND") {
+      return res.status(404).json({ ok: false, error: "User profile not found." });
+    }
+    if (msg === "ACCOUNT_BLOCKED") {
+      return res.status(403).json({ ok: false, error: "Account is restricted." });
+    }
+    if (msg === "MOBILE_UNVERIFIED") {
+      return res.status(403).json({
+        ok: false,
+        error: "Mobile Verification Required! Please verify your mobile number in Profile Settings."
+      });
+    }
+    if (msg.startsWith("INSUFFICIENT_BALANCE:")) {
+      const bal = msg.split(":")[1] || "0.00";
+      return res.status(400).json({
+        ok: false,
+        error: `Insufficient Available Balance (₹${bal}).`
+      });
+    }
+    console.error("[Server Solo Place Error]:", msg);
+    return res.status(500).json({ ok: false, error: "Failed to execute solo trade on server." });
+  }
+});
 
 /**
  * API: Instant Authoritative Solo Trade Settlement (Binomo-style 0s server lock)
@@ -1985,17 +2248,18 @@ function startRealtimeServerPoolWatcher() {
 }
 
 // ============================================================================
-// SERVER-AUTHORITATIVE CALL/PUT POOL AUTO-LAUNCH ENGINE
-// Runs 24/7 on the server with atomic Firestore transactions (zero duplicates).
+// SERVER-AUTHORITATIVE MULTI-SLOT FIXED-ENTRY CALL/PUT POOL AUTO-LAUNCH ENGINE
+// Runs 24/7 on the server with independent slots for different Fixed Entry fees.
 // ============================================================================
-interface ServerCallPutAutoLaunchConfig {
+interface ServerCallPutAutoLaunchSlot {
+  id: string;
+  name: string;
   enabled: boolean;
+  fixedEntryAmount: number;
   assetPair: string;
   tradingSymbol: string;
   rotatePairs: boolean;
   rotationPairs: Array<{ pair: string; symbol: string }>;
-  targetAmount: number;
-  minContribution: number;
   maxParticipants: number;
   fundingDurationSeconds: number;
   tradeDurationSeconds: 30 | 60 | 180 | 300;
@@ -2003,6 +2267,14 @@ interface ServerCallPutAutoLaunchConfig {
   riskLevel: "NO_RISK" | "LOW" | "MEDIUM" | "HIGH";
   launchTrigger: "ON_SETTLE" | "ON_LOCK";
   delayBetweenPoolsSeconds: number;
+  roundCounter: number;
+  lastLaunchedPoolId?: string;
+  lastLaunchedAt?: string;
+}
+
+interface ServerCallPutAutoLaunchConfig {
+  enabled: boolean;
+  slots: ServerCallPutAutoLaunchSlot[];
   roundCounter: number;
   lastLaunchedPoolId?: string;
   lastLaunchedAt?: string;
@@ -2016,21 +2288,27 @@ const DEFAULT_SERVER_AUTO_LAUNCH_PAIRS = [
 ];
 
 let cachedAutoLaunchConfig: ServerCallPutAutoLaunchConfig | null = null;
-let autoLaunchInFlight: Promise<{ ok: boolean; launched?: boolean; poolId?: string; reason?: string }> | null = null;
+let autoLaunchInFlight: Promise<{
+  ok: boolean;
+  launched?: boolean;
+  launchedCount?: number;
+  poolId?: string;
+  reason?: string;
+}> | null = null;
 let pendingAutoLaunchTimer: ReturnType<typeof setTimeout> | null = null;
 
-function parseServerAutoLaunchConfig(raw: any): ServerCallPutAutoLaunchConfig {
+function parseServerAutoLaunchSlot(raw: any, fallbackId: string): ServerCallPutAutoLaunchSlot {
   const tradeDur = normalizePoolTradeDurationSeconds(raw?.tradeDurationSeconds, "1M");
+  const safeTradeDur: 30 | 60 | 180 | 300 =
+    tradeDur === 30 || tradeDur === 60 || tradeDur === 180 || tradeDur === 300 ? tradeDur : 60;
   const fundingRaw = Number(raw?.fundingDurationSeconds);
   const fundingDurationSeconds =
     Number.isFinite(fundingRaw) && fundingRaw >= 30
       ? Math.min(86400, Math.round(fundingRaw))
       : 120;
-  const targetRaw = Number(raw?.targetAmount);
-  const targetAmount = Number.isFinite(targetRaw) && targetRaw >= 50 ? Math.round(targetRaw) : 5000;
-  const minRaw = Number(raw?.minContribution);
-  const minContribution =
-    Number.isFinite(minRaw) && minRaw >= 1 ? Math.min(targetAmount, Math.round(minRaw)) : 50;
+  const fixedRaw = Number(raw?.fixedEntryAmount ?? raw?.minContribution);
+  const fixedEntryAmount =
+    Number.isFinite(fixedRaw) && fixedRaw >= 1 ? Math.min(1000000, Math.round(fixedRaw)) : 50;
   const maxPartRaw = Number(raw?.maxParticipants);
   const maxParticipants =
     Number.isFinite(maxPartRaw) && maxPartRaw >= 2 ? Math.min(1000, Math.round(maxPartRaw)) : 50;
@@ -2050,23 +2328,32 @@ function parseServerAutoLaunchConfig(raw: any): ServerCallPutAutoLaunchConfig {
       ? raw.rotationPairs.filter((p: any) => p && typeof p.pair === "string" && typeof p.symbol === "string")
       : DEFAULT_SERVER_AUTO_LAUNCH_PAIRS;
 
+  const id = typeof raw?.id === "string" && raw.id.trim() ? raw.id.trim() : fallbackId;
+  const assetPair =
+    typeof raw?.assetPair === "string" && raw.assetPair.trim()
+      ? raw.assetPair.trim()
+      : "BTC / USDT (Bitcoin)";
+  const tradingSymbol =
+    typeof raw?.tradingSymbol === "string" && raw.tradingSymbol.trim()
+      ? raw.tradingSymbol.trim()
+      : "BINANCE:BTCUSDT";
+  const name =
+    typeof raw?.name === "string" && raw.name.trim()
+      ? raw.name.trim()
+      : `₹${fixedEntryAmount} CALL/PUT`;
+
   return {
-    enabled: !!raw?.enabled,
-    assetPair:
-      typeof raw?.assetPair === "string" && raw.assetPair.trim()
-        ? raw.assetPair.trim()
-        : "BTC / USDT (Bitcoin)",
-    tradingSymbol:
-      typeof raw?.tradingSymbol === "string" && raw.tradingSymbol.trim()
-        ? raw.tradingSymbol.trim()
-        : "BINANCE:BTCUSDT",
+    id,
+    name,
+    enabled: raw?.enabled !== false,
+    fixedEntryAmount,
+    assetPair,
+    tradingSymbol,
     rotatePairs: !!raw?.rotatePairs,
     rotationPairs: rotationPairs.length > 0 ? rotationPairs : DEFAULT_SERVER_AUTO_LAUNCH_PAIRS,
-    targetAmount,
-    minContribution,
     maxParticipants,
     fundingDurationSeconds,
-    tradeDurationSeconds: (tradeDur === 30 || tradeDur === 60 || tradeDur === 180 || tradeDur === 300 ? tradeDur : 60),
+    tradeDurationSeconds: safeTradeDur,
     commissionRate: normalizeCommissionRate(raw?.commissionRate ?? DEFAULT_POOL_COMMISSION_RATE),
     riskLevel,
     launchTrigger,
@@ -2075,6 +2362,31 @@ function parseServerAutoLaunchConfig(raw: any): ServerCallPutAutoLaunchConfig {
       typeof raw?.roundCounter === "number" && Number.isFinite(raw.roundCounter)
         ? Math.max(0, Math.floor(raw.roundCounter))
         : 0,
+    lastLaunchedPoolId: typeof raw?.lastLaunchedPoolId === "string" ? raw.lastLaunchedPoolId : undefined,
+    lastLaunchedAt: typeof raw?.lastLaunchedAt === "string" ? raw.lastLaunchedAt : undefined
+  };
+}
+
+function parseServerAutoLaunchConfig(raw: any): ServerCallPutAutoLaunchConfig {
+  let slots: ServerCallPutAutoLaunchSlot[] = [];
+  if (Array.isArray(raw?.slots) && raw.slots.length > 0) {
+    const seen = new Set<string>();
+    slots = raw.slots
+      .slice(0, 12)
+      .map((s: any, idx: number) => parseServerAutoLaunchSlot(s, `slot_${idx + 1}`))
+      .filter((s: ServerCallPutAutoLaunchSlot) => {
+        if (seen.has(s.id)) return false;
+        seen.add(s.id);
+        return true;
+      });
+  } else {
+    slots = [parseServerAutoLaunchSlot(raw || {}, "slot_default_50")];
+  }
+
+  return {
+    enabled: !!raw?.enabled,
+    slots,
+    roundCounter: slots.reduce((sum, s) => sum + (s.roundCounter || 0), 0),
     lastLaunchedPoolId: typeof raw?.lastLaunchedPoolId === "string" ? raw.lastLaunchedPoolId : undefined,
     lastLaunchedAt: typeof raw?.lastLaunchedAt === "string" ? raw.lastLaunchedAt : undefined
   };
@@ -2089,9 +2401,16 @@ function scheduleCallPutAutoLaunchCheck(reason: string, immediate = false) {
     return;
   }
 
-  const delayMs = immediate
-    ? 0
-    : Math.max(500, (cachedAutoLaunchConfig?.delayBetweenPoolsSeconds ?? 3) * 1000);
+  const minDelaySec = cachedAutoLaunchConfig?.slots?.length
+    ? Math.min(
+        ...cachedAutoLaunchConfig.slots
+          .filter((s) => s.enabled)
+          .map((s) => s.delayBetweenPoolsSeconds)
+          .concat([3])
+      )
+    : 3;
+
+  const delayMs = immediate ? 0 : Math.max(500, minDelaySec * 1000);
 
   if (pendingAutoLaunchTimer) {
     clearTimeout(pendingAutoLaunchTimer);
@@ -2104,8 +2423,15 @@ function scheduleCallPutAutoLaunchCheck(reason: string, immediate = false) {
 
 async function ensureAutoLaunchCallPutPool(
   reason: string,
-  forceImmediate = false
-): Promise<{ ok: boolean; launched?: boolean; poolId?: string; reason?: string }> {
+  forceImmediate = false,
+  targetSlotId?: string
+): Promise<{
+  ok: boolean;
+  launched?: boolean;
+  launchedCount?: number;
+  poolId?: string;
+  reason?: string;
+}> {
   if (autoLaunchInFlight) return autoLaunchInFlight;
 
   const work = (async () => {
@@ -2114,154 +2440,196 @@ async function ensureAutoLaunchCallPutPool(
       const cfgSnap = await getDoc(cfgRef);
       if (!cfgSnap.exists()) {
         cachedAutoLaunchConfig = parseServerAutoLaunchConfig({ enabled: false });
-        return { ok: true, launched: false, reason: "CONFIG_NOT_SET" };
+        return { ok: true, launched: false, launchedCount: 0, reason: "CONFIG_NOT_SET" };
       }
 
       const cfg = parseServerAutoLaunchConfig(cfgSnap.data());
       cachedAutoLaunchConfig = cfg;
 
       if (!cfg.enabled) {
-        return { ok: true, launched: false, reason: "DISABLED" };
+        return { ok: true, launched: false, launchedCount: 0, reason: "DISABLED" };
       }
 
-      // Check existing live CALL/PUT pools in Firestore
+      const candidateSlots = cfg.slots.filter((s) => {
+        if (!s.enabled) return false;
+        if (targetSlotId && s.id !== targetSlotId) return false;
+        return true;
+      });
+
+      if (candidateSlots.length === 0) {
+        return { ok: true, launched: false, launchedCount: 0, reason: "NO_ENABLED_SLOTS" };
+      }
+
+      // Query all currently live CALL/PUT pools once
       const liveQ = query(
         collection(db, "trade_pools"),
         where("status", "in", ["WAITING", "ACTIVE"])
       );
       const liveSnap = await getDocs(liveQ);
-      let waitingCallPut = 0;
-      let activeCallPut = 0;
-
+      const livePools: any[] = [];
       liveSnap.forEach((docSnap) => {
         const p: any = docSnap.data();
         if (p && p.isCallPutPool) {
-          if (p.status === "WAITING") waitingCallPut += 1;
-          else if (p.status === "ACTIVE") activeCallPut += 1;
+          livePools.push({ ...p, id: docSnap.id });
         }
       });
 
-      if (!forceImmediate) {
-        if (cfg.launchTrigger === "ON_LOCK") {
-          if (waitingCallPut > 0) {
-            return { ok: true, launched: false, reason: "WAITING_CALL_PUT_EXISTS" };
+      let launchedCount = 0;
+      let lastPoolId: string | undefined;
+
+      for (let slotIdx = 0; slotIdx < candidateSlots.length; slotIdx++) {
+        const slot = candidateSlots[slotIdx];
+        const slotPools = livePools.filter(
+          (p) =>
+            p.autoLaunchSlotId === slot.id ||
+            (!p.autoLaunchSlotId && slot.id === "slot_default_50" && cfg.slots.length === 1)
+        );
+        const waitingForSlot = slotPools.filter((p) => p.status === "WAITING").length;
+        const activeForSlot = slotPools.filter((p) => p.status === "ACTIVE").length;
+
+        if (!forceImmediate) {
+          if (slot.launchTrigger === "ON_LOCK") {
+            if (waitingForSlot > 0) continue;
+          } else {
+            if (waitingForSlot > 0 || activeForSlot > 0) continue;
           }
         } else {
-          // Default ON_SETTLE: strictly one CALL/PUT pool at a time (launches next right after previous settles/refunds)
-          if (waitingCallPut > 0 || activeCallPut > 0) {
-            return { ok: true, launched: false, reason: "LIVE_CALL_PUT_EXISTS" };
-          }
+          if (waitingForSlot >= 2) continue;
         }
-      } else {
-        // Even on manual "Launch Next Now" click, prevent >3 waiting CALL/PUT pools stacking accidentally
-        if (waitingCallPut >= 3) {
-          return { ok: true, launched: false, reason: "MAX_WAITING_REACHED" };
+
+        let launchedPoolId: string | undefined;
+        let launchedExpiresAt: string | undefined;
+        let chosenPairObj = { pair: slot.assetPair, symbol: slot.tradingSymbol };
+        let launchRound = slot.roundCounter + 1;
+
+        await runTransaction(db, async (transaction) => {
+          const freshCfgSnap = await transaction.get(cfgRef);
+          if (!freshCfgSnap.exists()) return;
+          const freshCfg = parseServerAutoLaunchConfig(freshCfgSnap.data());
+          if (!freshCfg.enabled) return;
+
+          const freshSlotIndex = freshCfg.slots.findIndex((s) => s.id === slot.id);
+          if (freshSlotIndex < 0) return;
+          const freshSlot = freshCfg.slots[freshSlotIndex];
+          if (!freshSlot.enabled) return;
+
+          // Per-slot multi-instance anti-duplicate guard (4s)
+          if (!forceImmediate && freshSlot.lastLaunchedAt) {
+            const elapsed = Date.now() - new Date(freshSlot.lastLaunchedAt).getTime();
+            if (isFinite(elapsed) && elapsed < 4000) {
+              return;
+            }
+          }
+
+          launchRound = freshSlot.roundCounter + 1;
+          if (freshSlot.rotatePairs && freshSlot.rotationPairs.length > 0) {
+            chosenPairObj = freshSlot.rotationPairs[(launchRound - 1) % freshSlot.rotationPairs.length];
+          } else {
+            chosenPairObj = { pair: freshSlot.assetPair, symbol: freshSlot.tradingSymbol };
+          }
+
+          const nowMs = Date.now() + slotIdx;
+          const nowIso = new Date(nowMs).toISOString();
+          const expiresIso = new Date(nowMs + freshSlot.fundingDurationSeconds * 1000).toISOString();
+          const suffix = slot.id.replace(/[^A-Za-z0-9]/g, "").slice(-6) || String(slotIdx);
+          const poolId = `pool_${nowMs}_${suffix}`;
+
+          const durationLabel =
+            freshSlot.tradeDurationSeconds === 30
+              ? "30S"
+              : freshSlot.tradeDurationSeconds === 180
+              ? "3M"
+              : freshSlot.tradeDurationSeconds === 300
+              ? "5M"
+              : "1M";
+
+          const expectedReturn = Math.round((100 - freshSlot.commissionRate) * 100) / 100;
+          const fixedEntry = freshSlot.fixedEntryAmount;
+          const targetCap = fixedEntry * freshSlot.maxParticipants;
+
+          const newPoolDoc = {
+            id: poolId,
+            status: "WAITING",
+            tradeType: "CALL",
+            targetAmount: targetCap,
+            minContribution: fixedEntry,
+            fixedEntryAmount: fixedEntry,
+            maxParticipants: freshSlot.maxParticipants,
+            timeoutSeconds: freshSlot.fundingDurationSeconds,
+            createdAt: nowIso,
+            expiresAt: expiresIso,
+            totalCollected: 0,
+            participantsCount: 0,
+            participants: {},
+            outcome: null,
+            expectedReturn,
+            isFreePool: false,
+            freeRewardAmount: 0,
+            isCallPutPool: true,
+            isAutoLaunched: true,
+            autoLaunchSlotId: freshSlot.id,
+            autoLaunchRound: launchRound,
+            commissionRate: freshSlot.commissionRate,
+            callTotal: 0,
+            putTotal: 0,
+            callParticipantsCount: 0,
+            putParticipantsCount: 0,
+            tradeDurationSeconds: freshSlot.tradeDurationSeconds,
+            assetPair: chosenPairObj.pair,
+            tradingSymbol: chosenPairObj.symbol,
+            scheduledExecutionTime: `${freshSlot.name} • Round #${launchRound} (${durationLabel} Live Trade)`,
+            timeframe: durationLabel,
+            riskLevel: freshSlot.riskLevel
+          };
+
+          const updatedSlots = freshCfg.slots.map((s, idx) =>
+            idx === freshSlotIndex
+              ? {
+                  ...s,
+                  roundCounter: launchRound,
+                  lastLaunchedPoolId: poolId,
+                  lastLaunchedAt: nowIso
+                }
+              : s
+          );
+
+          transaction.set(doc(db, "trade_pools", poolId), newPoolDoc);
+          transaction.set(
+            cfgRef,
+            {
+              slots: updatedSlots,
+              roundCounter: updatedSlots.reduce((sum, s) => sum + (s.roundCounter || 0), 0),
+              lastLaunchedPoolId: poolId,
+              lastLaunchedAt: nowIso
+            },
+            { merge: true }
+          );
+
+          launchedPoolId = poolId;
+          launchedExpiresAt = expiresIso;
+        });
+
+        if (launchedPoolId && launchedExpiresAt) {
+          launchedCount += 1;
+          lastPoolId = launchedPoolId;
+          warmPoolLiveFeed(chosenPairObj.symbol, chosenPairObj.pair);
+          scheduleExactPoolFundingExpiry(launchedPoolId, launchedExpiresAt);
+          console.log(
+            `[Server Auto-Launch] Slot "${slot.name}" (Fixed ₹${slot.fixedEntryAmount}) Round #${launchRound} launched (${launchedPoolId}) | Pair: ${chosenPairObj.pair} | Expiry: ${slot.tradeDurationSeconds}s | Trigger: ${reason}`
+          );
         }
       }
 
-      let launchedPoolId: string | undefined;
-      let launchedExpiresAt: string | undefined;
-      let chosenPairObj = { pair: cfg.assetPair, symbol: cfg.tradingSymbol };
-      let launchRound = cfg.roundCounter + 1;
-
-      await runTransaction(db, async (transaction) => {
-        const freshCfgSnap = await transaction.get(cfgRef);
-        if (!freshCfgSnap.exists()) return;
-        const freshCfg = parseServerAutoLaunchConfig(freshCfgSnap.data());
-        if (!freshCfg.enabled) return;
-
-        // Multi-instance / race duplicate guard: require at least 4s gap unless explicitly forced
-        if (!forceImmediate && freshCfg.lastLaunchedAt) {
-          const elapsed = Date.now() - new Date(freshCfg.lastLaunchedAt).getTime();
-          if (isFinite(elapsed) && elapsed < 4000) {
-            return;
-          }
-        }
-
-        launchRound = freshCfg.roundCounter + 1;
-        if (freshCfg.rotatePairs && freshCfg.rotationPairs.length > 0) {
-          chosenPairObj = freshCfg.rotationPairs[(launchRound - 1) % freshCfg.rotationPairs.length];
-        } else {
-          chosenPairObj = { pair: freshCfg.assetPair, symbol: freshCfg.tradingSymbol };
-        }
-
-        const nowMs = Date.now();
-        const nowIso = new Date(nowMs).toISOString();
-        const expiresIso = new Date(nowMs + freshCfg.fundingDurationSeconds * 1000).toISOString();
-        const poolId = `pool_${nowMs}`;
-
-        const durationLabel =
-          freshCfg.tradeDurationSeconds === 30
-            ? "30S"
-            : freshCfg.tradeDurationSeconds === 180
-            ? "3M"
-            : freshCfg.tradeDurationSeconds === 300
-            ? "5M"
-            : "1M";
-
-        const expectedReturn = Math.round((100 - freshCfg.commissionRate) * 100) / 100;
-
-        const newPoolDoc = {
-          id: poolId,
-          status: "WAITING",
-          tradeType: "CALL",
-          targetAmount: freshCfg.targetAmount,
-          minContribution: freshCfg.minContribution,
-          maxParticipants: freshCfg.maxParticipants,
-          timeoutSeconds: freshCfg.fundingDurationSeconds,
-          createdAt: nowIso,
-          expiresAt: expiresIso,
-          totalCollected: 0,
-          participantsCount: 0,
-          participants: {},
-          outcome: null,
-          expectedReturn,
-          isFreePool: false,
-          freeRewardAmount: 0,
-          isCallPutPool: true,
-          isAutoLaunched: true,
-          autoLaunchRound: launchRound,
-          commissionRate: freshCfg.commissionRate,
-          callTotal: 0,
-          putTotal: 0,
-          callParticipantsCount: 0,
-          putParticipantsCount: 0,
-          tradeDurationSeconds: freshCfg.tradeDurationSeconds,
-          assetPair: chosenPairObj.pair,
-          tradingSymbol: chosenPairObj.symbol,
-          scheduledExecutionTime: `Auto-Launch Round #${launchRound} (${durationLabel} Live Trade)`,
-          timeframe: durationLabel,
-          riskLevel: freshCfg.riskLevel
-        };
-
-        transaction.set(doc(db, "trade_pools", poolId), newPoolDoc);
-        transaction.set(
-          cfgRef,
-          {
-            roundCounter: launchRound,
-            lastLaunchedPoolId: poolId,
-            lastLaunchedAt: nowIso
-          },
-          { merge: true }
-        );
-
-        launchedPoolId = poolId;
-        launchedExpiresAt = expiresIso;
-      });
-
-      if (launchedPoolId && launchedExpiresAt) {
-        warmPoolLiveFeed(chosenPairObj.symbol, chosenPairObj.pair);
-        scheduleExactPoolFundingExpiry(launchedPoolId, launchedExpiresAt);
-        console.log(
-          `[Server Auto-Launch] CALL/PUT Round #${launchRound} launched (${launchedPoolId}) | Pair: ${chosenPairObj.pair} | Funding: ${cfg.fundingDurationSeconds}s | Expiry: ${cfg.tradeDurationSeconds}s | Trigger: ${reason}`
-        );
-        return { ok: true, launched: true, poolId: launchedPoolId, reason };
-      }
-
-      return { ok: true, launched: false, reason: "SKIPPED_BY_GUARD" };
+      return {
+        ok: true,
+        launched: launchedCount > 0,
+        launchedCount,
+        poolId: lastPoolId,
+        reason: launchedCount > 0 ? reason : "ALL_SLOTS_BUSY"
+      };
     } catch (err: any) {
       console.error("[Server Auto-Launch Error]:", err?.message);
-      return { ok: false, launched: false, reason: "ERROR" };
+      return { ok: false, launched: false, launchedCount: 0, reason: "ERROR" };
     } finally {
       autoLaunchInFlight = null;
     }
@@ -2336,7 +2704,7 @@ async function autoProcessTradePoolsServer() {
       await Promise.allSettled(tasks);
     }
 
-    // Safety check: if CALL/PUT auto-launch is enabled and no eligible pool is running, launch next round
+    // Safety check: if CALL/PUT auto-launch is enabled, launch any eligible slots
     await ensureAutoLaunchCallPutPool("SWEEPER_CHECK");
   } catch (err: any) {
     console.error("[Server Pool Sweeper Error]:", err?.message);
@@ -2351,12 +2719,21 @@ setTimeout(autoProcessTradePoolsServer, 3000);
 setInterval(autoProcessTradePoolsServer, 15000);
 
 /**
- * API: Sync / Trigger Server-Authoritative CALL/PUT Auto-Launch Check
+ * API: Sync / Trigger Server-Authoritative CALL/PUT Auto-Launch Check (all slots or specific slotId)
  */
 app.post("/api/pool/auto-launch/sync", async (req, res) => {
   try {
     const forceNow = req.body?.forceNow === true;
-    const result = await ensureAutoLaunchCallPutPool(forceNow ? "ADMIN_MANUAL_TRIGGER" : "ADMIN_SYNC", forceNow);
+    const rawSlotId = req.body?.slotId;
+    const slotId =
+      typeof rawSlotId === "string" && /^[A-Za-z0-9_-]{2,80}$/.test(rawSlotId.trim())
+        ? rawSlotId.trim()
+        : undefined;
+    const result = await ensureAutoLaunchCallPutPool(
+      forceNow ? "ADMIN_MANUAL_TRIGGER" : "ADMIN_SYNC",
+      forceNow,
+      slotId
+    );
     return res.status(result.ok ? 200 : 500).json(result);
   } catch {
     return res.status(500).json({ ok: false, error: "Failed to sync CALL/PUT auto-launch." });

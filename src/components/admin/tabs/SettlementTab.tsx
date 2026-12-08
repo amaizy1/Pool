@@ -8,7 +8,10 @@ import {
   POOL_TRADE_DURATIONS,
   PoolTradeDuration,
   CallPutAutoLaunchConfig,
+  CallPutAutoLaunchSlot,
   DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG,
+  DEFAULT_CALL_PUT_AUTO_LAUNCH_SLOT,
+  DEFAULT_AUTO_LAUNCH_ROTATION_PAIRS,
   CallPutAutoLaunchTrigger
 } from "../../../types";
 import {
@@ -60,7 +63,7 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
   );
   const [isSavingGlobalComm, setIsSavingGlobalComm] = useState(false);
 
-  // CALL/PUT Auto-Launch Engine State (Server-Authoritative Back-to-Back Pools)
+  // CALL/PUT Multi-Slot Auto-Launch Engine State (Server-Authoritative Back-to-Back Pools)
   const [autoLaunchConfig, setAutoLaunchConfig] = useState<CallPutAutoLaunchConfig>(
     DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG
   );
@@ -70,7 +73,7 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
   const [hasLoadedAutoDraft, setHasLoadedAutoDraft] = useState(false);
   const [isSavingAutoLaunch, setIsSavingAutoLaunch] = useState(false);
   const [isTogglingAutoLaunch, setIsTogglingAutoLaunch] = useState(false);
-  const [isTriggeringNextAuto, setIsTriggeringNextAuto] = useState(false);
+  const [triggeringSlotId, setTriggeringSlotId] = useState<string | null>(null);
   const [showAutoSettings, setShowAutoSettings] = useState(true);
 
   // Per-pool live commission override map (poolId -> string input)
@@ -122,7 +125,7 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
     return () => unsub();
   }, []);
 
-  // Subscribe to CALL/PUT Auto-Launch config in Firestore
+  // Subscribe to CALL/PUT Multi-Slot Auto-Launch config in Firestore
   useEffect(() => {
     const unsub = subscribeCallPutAutoLaunchConfig((cfg) => {
       setAutoLaunchConfig(cfg);
@@ -130,9 +133,24 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
         if (!hasLoadedAutoDraft) {
           return cfg;
         }
+        // Merge live server counters/timestamps per slot without overwriting unsaved admin form edits
+        const liveSlotMap = new Map<string, CallPutAutoLaunchSlot>(
+          (cfg.slots || []).map((s) => [s.id, s])
+        );
+        const mergedSlots = (prev.slots || []).map((slot) => {
+          const live = liveSlotMap.get(slot.id);
+          if (!live) return slot;
+          return {
+            ...slot,
+            roundCounter: live.roundCounter,
+            lastLaunchedPoolId: live.lastLaunchedPoolId,
+            lastLaunchedAt: live.lastLaunchedAt
+          };
+        });
         return {
           ...prev,
           enabled: cfg.enabled,
+          slots: mergedSlots.length > 0 ? mergedSlots : cfg.slots,
           roundCounter: cfg.roundCounter,
           lastLaunchedPoolId: cfg.lastLaunchedPoolId,
           lastLaunchedAt: cfg.lastLaunchedAt,
@@ -204,6 +222,73 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
     }
   };
 
+  const handleAddAutoSlot = (presetFee: number = 100) => {
+    if ((autoDraft.slots || []).length >= 12) {
+      onTriggerNotification?.("Maximum 12 simultaneous auto-launch slots allowed.", "error");
+      return;
+    }
+    const safeFee = Math.max(1, Math.round(presetFee));
+    const newSlot: CallPutAutoLaunchSlot = {
+      ...DEFAULT_CALL_PUT_AUTO_LAUNCH_SLOT,
+      id: `slot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: `₹${safeFee} Fixed Pool`,
+      enabled: true,
+      fixedEntryAmount: safeFee,
+      commissionRate: commissionConfig.defaultCommissionRate ?? DEFAULT_POOL_COMMISSION_RATE,
+      rotationPairs: DEFAULT_AUTO_LAUNCH_ROTATION_PAIRS,
+      roundCounter: 0
+    };
+    setAutoDraft((prev) => ({
+      ...prev,
+      slots: [...(prev.slots || []), newSlot]
+    }));
+  };
+
+  const handleUpdateAutoSlot = (
+    slotId: string,
+    patch: Partial<CallPutAutoLaunchSlot>
+  ) => {
+    setAutoDraft((prev) => ({
+      ...prev,
+      slots: (prev.slots || []).map((s) => (s.id === slotId ? { ...s, ...patch } : s))
+    }));
+  };
+
+  const handleRemoveAutoSlot = (slotId: string) => {
+    setAutoDraft((prev) => {
+      const remaining = (prev.slots || []).filter((s) => s.id !== slotId);
+      if (remaining.length === 0) return prev;
+      return { ...prev, slots: remaining };
+    });
+  };
+
+  const handleToggleSingleSlotEnabled = async (slotId: string) => {
+    const nextSlots = (autoDraft.slots || []).map((s) =>
+      s.id === slotId ? { ...s, enabled: !s.enabled } : s
+    );
+    const toggledSlot = nextSlots.find((s) => s.id === slotId);
+    setAutoDraft((prev) => ({ ...prev, slots: nextSlots }));
+    try {
+      setIsSavingAutoLaunch(true);
+      const saved = await saveCallPutAutoLaunchConfig(
+        { ...autoDraft, slots: nextSlots, enabled: autoLaunchConfig.enabled },
+        adminEmail
+      );
+      setAutoLaunchConfig(saved);
+      setAutoDraft(saved);
+      if (toggledSlot) {
+        onTriggerNotification?.(
+          `${toggledSlot.name} (Fixed ₹${toggledSlot.fixedEntryAmount}) ${toggledSlot.enabled ? "ENABLED" : "PAUSED"}.`,
+          toggledSlot.enabled ? "success" : "info"
+        );
+      }
+    } catch (err: any) {
+      onTriggerNotification?.(err.message || "Failed to update slot status", "error");
+    } finally {
+      setIsSavingAutoLaunch(false);
+    }
+  };
+
   const handleToggleAutoLaunch = async () => {
     const nextEnabled = !autoLaunchConfig.enabled;
     try {
@@ -214,9 +299,10 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
       );
       setAutoLaunchConfig(saved);
       setAutoDraft(saved);
+      const activeCount = (saved.slots || []).filter((s) => s.enabled).length;
       onTriggerNotification?.(
         nextEnabled
-          ? `CALL/PUT Pool Auto-Launch ENABLED! Next pool will launch automatically back-to-back.`
+          ? `Multi-Slot CALL/PUT Auto-Launch ENABLED (${activeCount} active fixed-entry channel${activeCount === 1 ? "" : "s"})!`
           : `CALL/PUT Pool Auto-Launch PAUSED. Running pools will still settle normally.`,
         nextEnabled ? "success" : "info"
       );
@@ -240,8 +326,9 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
       );
       setAutoLaunchConfig(saved);
       setAutoDraft(saved);
+      const activeCount = (saved.slots || []).filter((s) => s.enabled).length;
       onTriggerNotification?.(
-        `CALL/PUT Auto-Launch settings saved (${saved.rotatePairs ? "Rotating Pairs" : saved.assetPair} • ${saved.fundingDurationSeconds}s join • ${saved.tradeDurationSeconds}s trade).`,
+        `Saved ${saved.slots.length} Fixed-Entry CALL/PUT Auto-Launch slot${saved.slots.length === 1 ? "" : "s"} (${activeCount} active).`,
         "success"
       );
     } catch (err: any) {
@@ -251,28 +338,35 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
     }
   };
 
-  const handleTriggerNextAutoPoolNow = async () => {
+  const handleTriggerAutoSlotNow = async (slotId?: string) => {
     if (!autoLaunchConfig.enabled) {
-      onTriggerNotification?.("Enable CALL/PUT Auto-Launch first to spawn the next round.", "error");
+      onTriggerNotification?.("Turn ON Master Auto-Launch first to spawn rounds.", "error");
       return;
     }
     try {
-      setIsTriggeringNextAuto(true);
-      const res = await triggerServerCallPutAutoLaunchSync(true);
+      setTriggeringSlotId(slotId || "__ALL__");
+      // Save latest draft first so newly added/edited slots exist on server before spawning
+      const saved = await saveCallPutAutoLaunchConfig(
+        { ...autoDraft, enabled: autoLaunchConfig.enabled },
+        adminEmail
+      );
+      setAutoLaunchConfig(saved);
+      setAutoDraft(saved);
+      const res = await triggerServerCallPutAutoLaunchSync(true, slotId);
       if (res.launched) {
-        onTriggerNotification?.(`Auto-Launch spawned new CALL/PUT pool (${res.poolId})!`, "success");
+        onTriggerNotification?.(`Auto-Launch spawned new Fixed-Entry CALL/PUT pool (${res.poolId})!`, "success");
       } else {
         onTriggerNotification?.(
           res.reason === "MAX_WAITING_REACHED"
-            ? "Already 3 waiting CALL/PUT pools open. Let one start before spawning more."
-            : "A CALL/PUT pool is already active or recently launched.",
+            ? "Already 3 waiting pools open for this slot. Let one start before spawning more."
+            : "This slot already has an open/active pool or was just launched.",
           "info"
         );
       }
     } catch {
       onTriggerNotification?.("Could not trigger next auto-launch pool.", "error");
     } finally {
-      setIsTriggeringNextAuto(false);
+      setTriggeringSlotId(null);
     }
   };
 
@@ -287,8 +381,14 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
 
     const isFree = poolMode === "free";
     const isCallPut = poolMode === "call_put";
-    const finalTarget = isFree ? 0 : Number(targetAmount);
-    const finalMinContrib = isFree ? 0 : Number(minContribution);
+    const safeMaxParts = Math.max(2, Number(maxParticipants || 50));
+    const fixedEntryVal = isFree ? 0 : Math.max(1, Number(minContribution || 50));
+    const finalTarget = isFree
+      ? 0
+      : isCallPut
+      ? fixedEntryVal * safeMaxParts
+      : Number(targetAmount);
+    const finalMinContrib = isFree ? 0 : fixedEntryVal;
     const finalReward = isFree ? Number(freeRewardAmount || 10) : 0;
     const finalRisk = isFree ? "NO_RISK" : riskLevel;
     const safeComm = isCallPut
@@ -305,7 +405,7 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
       await createNewTradePool(
         finalTarget,
         finalMinContrib,
-        Number(maxParticipants),
+        safeMaxParts,
         Number(durationSeconds),
         isCallPut ? "CALL" : tradeType,
         finalExpectedReturn,
@@ -322,7 +422,7 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
       );
       onTriggerNotification?.(
         isCallPut
-          ? `⚔️ CALL/PUT Battle Pool for ${finalPair} launched (${safeComm}% commission / ${finalExpectedReturn}% to winners)!`
+          ? `⚔️ CALL/PUT Pool for ${finalPair} launched (Fixed Entry ₹${fixedEntryVal} • ${safeComm}% commission / ${finalExpectedReturn}% to winners)!`
           : isFree
           ? `🎁 Sponsored Free Pool for ${finalPair} launched successfully!`
           : `✅ Trade Pool for ${finalPair} created successfully!`,
@@ -532,7 +632,7 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
         </div>
       </div>
 
-      {/* 0B. CALL/PUT POOL AUTO-LAUNCH ENGINE (BACK-TO-BACK CONTINUOUS ROUNDS) */}
+      {/* 0B. MULTI-SLOT FIXED-ENTRY CALL/PUT POOL AUTO-LAUNCH ENGINE */}
       <div className={`bg-white dark:bg-slate-900 border rounded-3xl p-5 sm:p-6 shadow-sm transition-colors ${
         autoLaunchConfig.enabled
           ? "border-emerald-300 dark:border-emerald-800/80"
@@ -549,7 +649,7 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
             </div>
             <div>
               <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2 flex-wrap">
-                CALL/PUT Pool Auto-Launch
+                CALL/PUT Multi-Slot Auto-Launch
                 <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-black inline-flex items-center gap-1.5 ${
                   autoLaunchConfig.enabled
                     ? "bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300"
@@ -557,12 +657,12 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
                 }`}>
                   <span className={`h-2 w-2 rounded-full ${autoLaunchConfig.enabled ? "bg-emerald-500 animate-pulse" : "bg-slate-400"}`} />
                   {autoLaunchConfig.enabled
-                    ? `AUTO-LAUNCH ON • Round #${autoLaunchConfig.roundCounter || 0}`
+                    ? `ON • ${(autoLaunchConfig.slots || []).filter((s) => s.enabled).length}/${(autoLaunchConfig.slots || []).length} Slots Active`
                     : "AUTO-LAUNCH OFF"}
                 </span>
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Server automatically launches the next CALL/PUT pool right after the previous one finishes (24/7 back-to-back, zero duplicate pools).
+                Run multiple independent Fixed-Entry CALL/PUT pools simultaneously (e.g. ₹50, ₹100, ₹500). Each slot launches its next round automatically 24/7 on the server.
               </p>
               {autoLaunchConfig.lastLaunchedAt && (
                 <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-1.5 flex-wrap">
@@ -589,7 +689,7 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
               {autoLaunchConfig.enabled ? (
                 <>
                   <Pause className="h-3.5 w-3.5" />
-                  {isTogglingAutoLaunch ? "Updating..." : "Turn OFF Auto-Launch"}
+                  {isTogglingAutoLaunch ? "Updating..." : "Turn OFF All"}
                 </>
               ) : (
                 <>
@@ -602,12 +702,12 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
             {autoLaunchConfig.enabled && (
               <button
                 type="button"
-                disabled={isTriggeringNextAuto}
-                onClick={handleTriggerNextAutoPoolNow}
+                disabled={triggeringSlotId !== null}
+                onClick={() => handleTriggerAutoSlotNow(undefined)}
                 className="px-3.5 py-2.5 bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 shadow-xs cursor-pointer transition-all disabled:opacity-50"
               >
                 <PlusCircle className="h-3.5 w-3.5" />
-                {isTriggeringNextAuto ? "Launching..." : "Launch Next Now"}
+                {triggeringSlotId === "__ALL__" ? "Launching..." : "Sync All Slots"}
               </button>
             )}
 
@@ -617,261 +717,350 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
               className="px-3 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold rounded-xl flex items-center gap-1 cursor-pointer"
             >
               {showAutoSettings ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
-              Settings
+              Slots ({(autoDraft.slots || []).length})
             </button>
           </div>
         </div>
 
         {showAutoSettings && (
-          <form onSubmit={handleSaveAutoLaunchSettings} className="mt-5 pt-5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-            {/* Launch Mode */}
-            <div className="sm:col-span-2">
-              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
-                Auto-Launch Timing Mode
-              </label>
-              <div className="grid grid-cols-2 gap-2">
-                {([
-                  {
-                    id: "ON_SETTLE" as CallPutAutoLaunchTrigger,
-                    title: "After Pool Ends (1-by-1)",
-                    desc: "Ek pool settle/expire hote hi next aayega"
-                  },
-                  {
-                    id: "ON_LOCK" as CallPutAutoLaunchTrigger,
-                    title: "On Lock (Zero-Gap)",
-                    desc: "Funding lock hote hi next open ho jayega"
-                  }
-                ]).map((mode) => (
+          <form onSubmit={handleSaveAutoLaunchSettings} className="mt-5 pt-5 border-t border-slate-100 dark:border-slate-800 space-y-4">
+            {/* Add New Fixed-Entry Auto-Launch Slot Toolbar */}
+            <div className="flex items-center justify-between gap-2 flex-wrap bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl px-3.5 py-2.5">
+              <span className="text-[11px] font-extrabold text-slate-700 dark:text-slate-200 uppercase tracking-wider">
+                Add Fixed-Entry Auto-Launch Channel:
+              </span>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {[50, 100, 250, 500, 1000].map((fee) => (
                   <button
-                    key={mode.id}
+                    key={fee}
                     type="button"
-                    onClick={() => setAutoDraft((d) => ({ ...d, launchTrigger: mode.id }))}
-                    className={`p-2.5 rounded-xl border text-left cursor-pointer transition-all ${
-                      autoDraft.launchTrigger === mode.id
-                        ? "bg-violet-50 dark:bg-violet-950/50 border-violet-500 text-violet-900 dark:text-violet-100"
-                        : "bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400"
-                    }`}
+                    disabled={(autoDraft.slots || []).length >= 12}
+                    onClick={() => handleAddAutoSlot(fee)}
+                    className="px-2.5 py-1.5 bg-white dark:bg-slate-900 hover:bg-violet-50 dark:hover:bg-violet-950/60 text-violet-700 dark:text-violet-300 border border-violet-300/70 dark:border-violet-800 rounded-xl text-[11px] font-black font-mono cursor-pointer transition-all disabled:opacity-40 flex items-center gap-1"
                   >
-                    <div className="text-xs font-extrabold">{mode.title}</div>
-                    <div className="text-[10px] opacity-80 mt-0.5">{mode.desc}</div>
+                    <PlusCircle className="h-3 w-3" />
+                    ₹{fee} Slot
                   </button>
                 ))}
               </div>
             </div>
 
-            {/* Asset Pair + Rotate Option */}
-            <div className="sm:col-span-2">
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400">
-                  Trading Pair
-                </label>
-                <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-violet-600 dark:text-violet-400 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={autoDraft.rotatePairs}
-                    onChange={(e) => setAutoDraft((d) => ({ ...d, rotatePairs: e.target.checked }))}
-                    className="rounded accent-violet-600 cursor-pointer"
-                  />
-                  Auto-Rotate Top Pairs (BTC → EUR → Gold → ETH)
-                </label>
-              </div>
-              <select
-                disabled={autoDraft.rotatePairs}
-                value={autoDraft.assetPair}
-                onChange={(e) => {
-                  const found = POPULAR_TRADING_PAIRS.find((p) => p.pair === e.target.value);
-                  if (found) {
-                    setAutoDraft((d) => ({
-                      ...d,
-                      assetPair: found.pair,
-                      tradingSymbol: found.symbol
-                    }));
-                  }
-                }}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-slate-100 disabled:opacity-50"
-              >
-                {POPULAR_TRADING_PAIRS.map((p) => (
-                  <option key={p.pair} value={p.pair}>
-                    {p.pair}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Funding Window */}
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
-                Joining Window (Seconds)
-              </label>
-              <input
-                type="number"
-                min={30}
-                max={86400}
-                value={autoDraft.fundingDurationSeconds}
-                onChange={(e) =>
-                  setAutoDraft((d) => ({
-                    ...d,
-                    fundingDurationSeconds: Math.max(30, Number(e.target.value) || 30)
-                  }))
-                }
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
-              />
-              <div className="flex items-center gap-1 mt-1.5 flex-wrap">
-                {[
-                  { l: "30s", s: 30 },
-                  { l: "1m", s: 60 },
-                  { l: "2m", s: 120 },
-                  { l: "3m", s: 180 },
-                  { l: "5m", s: 300 }
-                ].map((opt) => (
-                  <button
-                    key={opt.l}
-                    type="button"
-                    onClick={() => setAutoDraft((d) => ({ ...d, fundingDurationSeconds: opt.s }))}
-                    className={`px-2 py-0.5 text-[10px] font-bold rounded-md cursor-pointer ${
-                      autoDraft.fundingDurationSeconds === opt.s
-                        ? "bg-indigo-600 text-white"
-                        : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400"
+            {/* Individual Auto-Launch Slot Cards */}
+            <div className="space-y-4">
+              {(autoDraft.slots || []).map((slot, idx) => {
+                const slotDistRate = Math.round((100 - normalizeCommissionRate(slot.commissionRate)) * 100) / 100;
+                const slotMaxPool = Math.max(1, slot.fixedEntryAmount) * Math.max(2, slot.maxParticipants);
+                return (
+                  <div
+                    key={slot.id}
+                    className={`rounded-2xl border p-4 transition-colors ${
+                      slot.enabled
+                        ? "bg-slate-50/70 dark:bg-slate-950/50 border-violet-200 dark:border-violet-900/60"
+                        : "bg-slate-100/50 dark:bg-slate-900/40 border-slate-200 dark:border-slate-800 opacity-80"
                     }`}
                   >
-                    {opt.l}
-                  </button>
-                ))}
-              </div>
+                    {/* Slot Header */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-3 mb-3 border-b border-slate-200/70 dark:border-slate-800">
+                      <div className="flex items-center gap-2 flex-wrap flex-1 min-w-0">
+                        <span className="px-2 py-0.5 bg-violet-600 text-white text-[10px] font-black rounded-md font-mono shrink-0">
+                          #{idx + 1}
+                        </span>
+                        <input
+                          type="text"
+                          value={slot.name}
+                          onChange={(e) => handleUpdateAutoSlot(slot.id, { name: e.target.value })}
+                          placeholder={`₹${slot.fixedEntryAmount} Fixed Pool`}
+                          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs font-extrabold text-slate-900 dark:text-slate-100 w-44 sm:w-52"
+                        />
+                        <span className="px-2 py-0.5 bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 rounded-lg text-[10px] font-black font-mono shrink-0">
+                          FIXED ₹{slot.fixedEntryAmount}
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                          Round #{slot.roundCounter || 0}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                        <button
+                          type="button"
+                          disabled={isSavingAutoLaunch}
+                          onClick={() => handleToggleSingleSlotEnabled(slot.id)}
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold cursor-pointer transition-all flex items-center gap-1 ${
+                            slot.enabled
+                              ? "bg-emerald-600 hover:bg-emerald-500 text-white"
+                              : "bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-300"
+                          }`}
+                        >
+                          {slot.enabled ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+                          {slot.enabled ? "Slot ON" : "Slot OFF"}
+                        </button>
+
+                        {autoLaunchConfig.enabled && slot.enabled && (
+                          <button
+                            type="button"
+                            disabled={triggeringSlotId !== null}
+                            onClick={() => handleTriggerAutoSlotNow(slot.id)}
+                            className="px-2.5 py-1.5 bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-bold rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            {triggeringSlotId === slot.id ? "Launching..." : "Launch Now"}
+                          </button>
+                        )}
+
+                        {(autoDraft.slots || []).length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveAutoSlot(slot.id)}
+                            title="Delete this slot"
+                            className="p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg cursor-pointer"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Slot Configuration Fields */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                      {/* Fixed Entry Fee */}
+                      <div>
+                        <label className="block text-[11px] font-bold text-amber-700 dark:text-amber-400 mb-1">
+                          Fixed Entry Fee (₹) *
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={1000000}
+                          value={slot.fixedEntryAmount}
+                          onChange={(e) => {
+                            const nextFee = Math.max(1, Number(e.target.value) || 1);
+                            handleUpdateAutoSlot(slot.id, { fixedEntryAmount: nextFee });
+                          }}
+                          className="w-full bg-amber-50/50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded-xl px-3 py-2 text-xs font-black font-mono text-slate-900 dark:text-slate-100"
+                        />
+                        <div className="flex items-center gap-1 mt-1.5 flex-wrap">
+                          {[50, 100, 250, 500, 1000].map((fee) => (
+                            <button
+                              key={fee}
+                              type="button"
+                              onClick={() => handleUpdateAutoSlot(slot.id, { fixedEntryAmount: fee })}
+                              className={`px-1.5 py-0.5 text-[10px] font-mono font-bold rounded-md cursor-pointer ${
+                                slot.fixedEntryAmount === fee
+                                  ? "bg-amber-600 text-white"
+                                  : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400"
+                              }`}
+                            >
+                              ₹{fee}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Asset Pair + Rotate */}
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400">
+                            Trading Pair
+                          </label>
+                          <label className="inline-flex items-center gap-1 text-[10px] font-bold text-violet-600 dark:text-violet-400 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={slot.rotatePairs}
+                              onChange={(e) => handleUpdateAutoSlot(slot.id, { rotatePairs: e.target.checked })}
+                              className="rounded accent-violet-600 cursor-pointer"
+                            />
+                            Rotate Pairs
+                          </label>
+                        </div>
+                        <select
+                          disabled={slot.rotatePairs}
+                          value={slot.assetPair}
+                          onChange={(e) => {
+                            const found = POPULAR_TRADING_PAIRS.find((p) => p.pair === e.target.value);
+                            if (found) {
+                              handleUpdateAutoSlot(slot.id, {
+                                assetPair: found.pair,
+                                tradingSymbol: found.symbol
+                              });
+                            }
+                          }}
+                          className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                        >
+                          {POPULAR_TRADING_PAIRS.map((p) => (
+                            <option key={p.pair} value={p.pair}>
+                              {p.pair}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {/* Joining Window */}
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                          Joining Window (Sec)
+                        </label>
+                        <input
+                          type="number"
+                          min={30}
+                          max={86400}
+                          value={slot.fundingDurationSeconds}
+                          onChange={(e) =>
+                            handleUpdateAutoSlot(slot.id, {
+                              fundingDurationSeconds: Math.max(30, Number(e.target.value) || 30)
+                            })
+                          }
+                          className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
+                        />
+                        <div className="flex items-center gap-1 mt-1.5 flex-wrap">
+                          {[
+                            { l: "30s", s: 30 },
+                            { l: "1m", s: 60 },
+                            { l: "2m", s: 120 },
+                            { l: "3m", s: 180 },
+                            { l: "5m", s: 300 }
+                          ].map((opt) => (
+                            <button
+                              key={opt.l}
+                              type="button"
+                              onClick={() => handleUpdateAutoSlot(slot.id, { fundingDurationSeconds: opt.s })}
+                              className={`px-1.5 py-0.5 text-[10px] font-bold rounded-md cursor-pointer ${
+                                slot.fundingDurationSeconds === opt.s
+                                  ? "bg-indigo-600 text-white"
+                                  : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400"
+                              }`}
+                            >
+                              {opt.l}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Trade Expiry */}
+                      <div>
+                        <label className="block text-[11px] font-bold text-indigo-700 dark:text-indigo-400 mb-1">
+                          Trade Expiry (After Lock)
+                        </label>
+                        <div className="grid grid-cols-4 gap-1">
+                          {POOL_TRADE_DURATIONS.map((opt) => (
+                            <button
+                              key={opt.seconds}
+                              type="button"
+                              onClick={() => handleUpdateAutoSlot(slot.id, { tradeDurationSeconds: opt.seconds })}
+                              className={`py-2 rounded-xl text-xs font-black border cursor-pointer ${
+                                slot.tradeDurationSeconds === opt.seconds
+                                  ? "bg-indigo-600 text-white border-indigo-600"
+                                  : "bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Launch Trigger Mode */}
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                          Round Timing Mode
+                        </label>
+                        <select
+                          value={slot.launchTrigger}
+                          onChange={(e) =>
+                            handleUpdateAutoSlot(slot.id, {
+                              launchTrigger: e.target.value as CallPutAutoLaunchTrigger
+                            })
+                          }
+                          className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
+                        >
+                          <option value="ON_SETTLE">1-by-1 (After Pool Ends)</option>
+                          <option value="ON_LOCK">Zero-Gap (On Funding Lock)</option>
+                        </select>
+                      </div>
+
+                      {/* Max Participants */}
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                          Max Traders (Cap ₹{slotMaxPool.toLocaleString()})
+                        </label>
+                        <input
+                          type="number"
+                          min={2}
+                          max={1000}
+                          value={slot.maxParticipants}
+                          onChange={(e) =>
+                            handleUpdateAutoSlot(slot.id, {
+                              maxParticipants: Math.max(2, Number(e.target.value) || 50)
+                            })
+                          }
+                          className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+
+                      {/* Commission Rate */}
+                      <div>
+                        <label className="block text-[11px] font-bold text-violet-700 dark:text-violet-400 mb-1">
+                          Commission % ({slotDistRate}% Winners)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min={MIN_POOL_COMMISSION_RATE}
+                          max={MAX_POOL_COMMISSION_RATE}
+                          value={slot.commissionRate}
+                          onChange={(e) =>
+                            handleUpdateAutoSlot(slot.id, {
+                              commissionRate: Number(e.target.value) || 0
+                            })
+                          }
+                          className="w-full bg-violet-50/40 dark:bg-violet-950/30 border border-violet-300 dark:border-violet-800 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+
+                      {/* Gap & Risk */}
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                            Gap (Sec)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={300}
+                            value={slot.delayBetweenPoolsSeconds}
+                            onChange={(e) =>
+                              handleUpdateAutoSlot(slot.id, {
+                                delayBetweenPoolsSeconds: Math.max(0, Number(e.target.value) || 0)
+                              })
+                            }
+                            className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                            Risk
+                          </label>
+                          <select
+                            value={slot.riskLevel}
+                            onChange={(e) =>
+                              handleUpdateAutoSlot(slot.id, { riskLevel: e.target.value as RiskLevel })
+                            }
+                            className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-2 py-2 text-xs text-slate-900 dark:text-slate-100"
+                          >
+                            <option value="NO_RISK">No Risk</option>
+                            <option value="LOW">Low</option>
+                            <option value="MEDIUM">Med</option>
+                            <option value="HIGH">High</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
 
-            {/* Live Trade Expiry Duration */}
-            <div>
-              <label className="block text-[11px] font-bold text-indigo-700 dark:text-indigo-400 mb-1">
-                Trade Expiry (After Lock)
-              </label>
-              <div className="grid grid-cols-4 gap-1">
-                {POOL_TRADE_DURATIONS.map((opt) => (
-                  <button
-                    key={opt.seconds}
-                    type="button"
-                    onClick={() => setAutoDraft((d) => ({ ...d, tradeDurationSeconds: opt.seconds }))}
-                    className={`py-2 rounded-xl text-xs font-black border cursor-pointer ${
-                      autoDraft.tradeDurationSeconds === opt.seconds
-                        ? "bg-indigo-600 text-white border-indigo-600"
-                        : "bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Max Pool Cap */}
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
-                Max Pool Cap (₹)
-              </label>
-              <input
-                type="number"
-                min={50}
-                value={autoDraft.targetAmount}
-                onChange={(e) =>
-                  setAutoDraft((d) => ({ ...d, targetAmount: Number(e.target.value) || 5000 }))
-                }
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
-              />
-            </div>
-
-            {/* Min Entry */}
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
-                Min Entry (₹)
-              </label>
-              <input
-                type="number"
-                min={1}
-                value={autoDraft.minContribution}
-                onChange={(e) =>
-                  setAutoDraft((d) => ({ ...d, minContribution: Number(e.target.value) || 10 }))
-                }
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
-              />
-            </div>
-
-            {/* Max Participants */}
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
-                Max Participants
-              </label>
-              <input
-                type="number"
-                min={2}
-                max={1000}
-                value={autoDraft.maxParticipants}
-                onChange={(e) =>
-                  setAutoDraft((d) => ({ ...d, maxParticipants: Number(e.target.value) || 50 }))
-                }
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
-              />
-            </div>
-
-            {/* Commission Rate */}
-            <div>
-              <label className="block text-[11px] font-bold text-violet-700 dark:text-violet-400 mb-1">
-                Platform Commission (%)
-              </label>
-              <input
-                type="number"
-                step="0.5"
-                min={MIN_POOL_COMMISSION_RATE}
-                max={MAX_POOL_COMMISSION_RATE}
-                value={autoDraft.commissionRate}
-                onChange={(e) =>
-                  setAutoDraft((d) => ({ ...d, commissionRate: Number(e.target.value) || 0 }))
-                }
-                className="w-full bg-violet-50/40 dark:bg-violet-950/30 border border-violet-300 dark:border-violet-800 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
-              />
-            </div>
-
-            {/* Delay Between Pools */}
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
-                Gap Between Rounds (Sec)
-              </label>
-              <input
-                type="number"
-                min={0}
-                max={300}
-                value={autoDraft.delayBetweenPoolsSeconds}
-                onChange={(e) =>
-                  setAutoDraft((d) => ({
-                    ...d,
-                    delayBetweenPoolsSeconds: Math.max(0, Number(e.target.value) || 0)
-                  }))
-                }
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
-              />
-            </div>
-
-            {/* Risk Level */}
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
-                Risk Level
-              </label>
-              <select
-                value={autoDraft.riskLevel}
-                onChange={(e) =>
-                  setAutoDraft((d) => ({ ...d, riskLevel: e.target.value as RiskLevel }))
-                }
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
-              >
-                <option value="NO_RISK">No Risk</option>
-                <option value="LOW">Low</option>
-                <option value="MEDIUM">Medium</option>
-                <option value="HIGH">High</option>
-              </select>
-            </div>
-
-            <div className="sm:col-span-2 lg:col-span-4 flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 flex-wrap">
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 flex-wrap">
               <span className="text-[11px] text-slate-500">
-                Winners split <strong className="text-emerald-600 dark:text-emerald-400">{Math.round((100 - normalizeCommissionRate(autoDraft.commissionRate)) * 100) / 100}%</strong> of losing pool • Platform keeps <strong className="text-amber-600 dark:text-amber-400">{normalizeCommissionRate(autoDraft.commissionRate)}%</strong>
+                Every slot enforces its exact Fixed Entry Fee (1 entry per trader) and runs its own independent 24/7 loop on the server.
               </span>
               <button
                 type="submit"
@@ -879,7 +1068,7 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
                 className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50"
               >
                 <Save className="h-3.5 w-3.5" />
-                {isSavingAutoLaunch ? "Saving..." : "Save Auto-Launch Settings"}
+                {isSavingAutoLaunch ? "Saving..." : `Save All Auto-Launch Slots (${(autoDraft.slots || []).length})`}
               </button>
             </div>
           </form>
@@ -1338,8 +1527,8 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
           <div className="mb-6 p-4 bg-violet-50/80 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-900 rounded-2xl flex items-start gap-3">
             <Scale className="h-5 w-5 text-violet-600 dark:text-violet-400 shrink-0 mt-0.5" />
             <div className="text-xs text-violet-950 dark:text-violet-200">
-              <strong className="block font-bold mb-0.5">CALL / PUT Winner-Loser Pool Rules:</strong>
-              Participants choose either <strong className="text-emerald-700 dark:text-emerald-400">CALL (UP)</strong> or <strong className="text-rose-700 dark:text-rose-400">PUT (DOWN)</strong>. On settlement, 100% of losing users' stakes are collected, <strong>{formCommRate}%</strong> platform commission is deducted, and <strong>{formDistRate}%</strong> is distributed proportionally among winners based on their investment. Total payout is strictly capped so distribution never exceeds collected losses. If only one side has participants, everyone gets a 100% principal refund with ₹0 fee.
+              <strong className="block font-bold mb-0.5">CALL / PUT Fixed-Entry Pool Rules:</strong>
+              Every participant joins once on <strong className="text-emerald-700 dark:text-emerald-400">CALL (UP)</strong> or <strong className="text-rose-700 dark:text-rose-400">PUT (DOWN)</strong> with the exact <strong>Fixed Entry Fee (₹{Number(minContribution) || 50})</strong>. On settlement, 100% of losing users' stakes are collected, <strong>{formCommRate}%</strong> platform commission is deducted, and <strong>{formDistRate}%</strong> is distributed among winners. Total payout never exceeds collected losses. If only one side has participants or market closes at entry (DRAW), everyone gets a 100% refund with ₹0 fee.
             </div>
           </div>
         )}
@@ -1447,7 +1636,7 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
             </div>
           )}
 
-          {/* Free Reward Amount vs Target Pool / Max Cap */}
+          {/* Free Reward Amount vs CALL/PUT Fixed Entry vs Standard Target + Min Contribution */}
           {poolMode === "free" ? (
             <div>
               <label className="block text-xs font-semibold text-emerald-700 dark:text-emerald-400 mb-1 flex items-center gap-1">
@@ -1477,37 +1666,74 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
                 ))}
               </div>
             </div>
-          ) : (
+          ) : poolMode === "call_put" ? (
             <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                {poolMode === "call_put" ? "Max Pool Cap (₹)" : "Target Amount ($ / ₹)"}
+              <label className="block text-xs font-semibold text-amber-700 dark:text-amber-400 mb-1">
+                Fixed Entry Fee (₹) *
               </label>
-              <input
-                type="number"
-                value={targetAmount}
-                onChange={(e) => setTargetAmount(e.target.value === "" ? "" : Number(e.target.value))}
-                min="50"
-                placeholder="5000"
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 dark:text-slate-100"
-                required
-              />
-            </div>
-          )}
-
-          {/* Min Contribution (Standard & CALL/PUT) */}
-          {(poolMode === "standard" || poolMode === "call_put") && (
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Min Contribution ($ / ₹)</label>
               <input
                 type="number"
                 value={minContribution}
                 onChange={(e) => setMinContribution(e.target.value === "" ? "" : Number(e.target.value))}
                 min="1"
                 placeholder="50"
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 dark:text-slate-100"
+                className="w-full bg-amber-50/40 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded-xl px-3.5 py-2.5 text-xs font-black font-mono text-slate-900 dark:text-slate-100"
                 required
               />
+              <div className="flex items-center justify-between gap-1 mt-1.5 flex-wrap">
+                <div className="flex items-center gap-1 flex-wrap">
+                  {[50, 100, 250, 500, 1000].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setMinContribution(preset)}
+                      className={`px-2 py-0.5 text-[10px] font-mono font-bold rounded-md cursor-pointer ${
+                        Number(minContribution) === preset
+                          ? "bg-amber-600 text-white"
+                          : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400"
+                      }`}
+                    >
+                      ₹{preset}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-[10px] font-mono text-slate-500">
+                  Max Pool: ₹{((Number(minContribution) || 50) * Math.max(2, Number(maxParticipants) || 50)).toLocaleString()}
+                </span>
+              </div>
             </div>
+          ) : (
+            <>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                  Target Amount ($ / ₹)
+                </label>
+                <input
+                  type="number"
+                  value={targetAmount}
+                  onChange={(e) => setTargetAmount(e.target.value === "" ? "" : Number(e.target.value))}
+                  min="50"
+                  placeholder="5000"
+                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 dark:text-slate-100"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                  Min Contribution ($ / ₹)
+                </label>
+                <input
+                  type="number"
+                  value={minContribution}
+                  onChange={(e) => setMinContribution(e.target.value === "" ? "" : Number(e.target.value))}
+                  min="1"
+                  placeholder="50"
+                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-900 dark:text-slate-100"
+                  required
+                />
+              </div>
+            </>
           )}
 
           {/* Expected Return (Hidden for CALL/PUT because payout is dynamically determined by losing pool) */}
@@ -1650,7 +1876,7 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
               {isCreatingPool
                 ? "Launching Pool..."
                 : poolMode === "call_put"
-                ? `Launch CALL/PUT Pool (${formDistRate}% Win / ${formCommRate}% Fee)`
+                ? `Launch CALL/PUT Pool (Fixed ₹${minContribution || 50} • ${formCommRate}% Fee)`
                 : poolMode === "free"
                 ? `Launch 🎁 Free Promo Pool (₹${freeRewardAmount || 10} Win Prize)`
                 : "Launch Standard Trade Pool"}

@@ -85,23 +85,26 @@ export const PoolCard: React.FC<PoolCardProps> = ({
   }, [symbolKey, pool.status]);
 
   const isCallPut = !!pool.isCallPutPool;
+  const fixedEntry = isCallPut
+    ? Math.max(1, Number(pool.fixedEntryAmount ?? pool.minContribution ?? 50))
+    : pool.minContribution;
   const existingUserEntry = currentUser ? pool.participants?.[currentUser.id] : undefined;
   const [selectedSide, setSelectedSide] = useState<TradeType>(
     existingUserEntry?.side === "PUT" ? "PUT" : "CALL"
   );
 
-  // Keep selected side locked to user's already-joined side if topping up
+  // Keep selected side locked to user's already-joined side
   useEffect(() => {
     if (existingUserEntry?.side === "CALL" || existingUserEntry?.side === "PUT") {
       setSelectedSide(existingUserEntry.side);
     }
   }, [existingUserEntry?.side, pool.id]);
 
-  // Synchronize contribution input default if admin config changes min contribution
+  // Synchronize contribution input default if admin config changes entry fee
   useEffect(() => {
-    setContribution(pool.minContribution.toString());
+    setContribution(fixedEntry.toString());
     setRiskAcknowledged(false); // Reset on pool changes
-  }, [pool.minContribution, pool.id]);
+  }, [fixedEntry, pool.id]);
 
   // Phase 1: Funding countdown timer -> triggers server-side participant lock & live entry price capture
   useEffect(() => {
@@ -207,9 +210,13 @@ export const PoolCard: React.FC<PoolCardProps> = ({
         throw new Error("Please check the warning box to acknowledge the risk of total investment loss.");
       }
 
-      const amountNum = pool.isFreePool ? 0 : parseInt(contribution);
+      if (isCallPut && existingUserEntry) {
+        throw new Error(`You already joined this CALL/PUT pool on ${existingUserEntry.side || "CALL"} with Fixed Entry ₹${fixedEntry}.`);
+      }
+
+      const amountNum = pool.isFreePool ? 0 : isCallPut ? fixedEntry : parseInt(contribution);
       if (!pool.isFreePool) {
-        if (isNaN(amountNum)) {
+        if (isNaN(amountNum) || amountNum <= 0) {
           throw new Error("Please enter a valid contribution amount.");
         }
         
@@ -355,7 +362,7 @@ export const PoolCard: React.FC<PoolCardProps> = ({
         callPoolTotal: callTotal,
         putPoolTotal: putTotal,
         side: selectedSide,
-        stake: parseFloat(contribution) || 0,
+        stake: isUserParticipating ? 0 : fixedEntry,
         commissionRate,
         alreadyInvestedOnSide: existingUserEntry?.side === selectedSide ? existingUserEntry.amount : 0
       })
@@ -392,9 +399,14 @@ export const PoolCard: React.FC<PoolCardProps> = ({
               </span>
             )}
             {isCallPut && (
-              <span className="bg-violet-600 text-white font-black text-[8.5px] px-1.5 py-0.5 rounded uppercase tracking-wider shrink-0 shadow-2xs">
-                CALL vs PUT POOL
-              </span>
+              <>
+                <span className="bg-violet-600 text-white font-black text-[8.5px] px-1.5 py-0.5 rounded uppercase tracking-wider shrink-0 shadow-2xs">
+                  CALL vs PUT POOL
+                </span>
+                <span className="bg-amber-500/15 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 border border-amber-500/40 font-black font-mono text-[9px] px-1.5 py-0.5 rounded uppercase tracking-wider shrink-0">
+                  FIXED ₹{fixedEntry}
+                </span>
+              </>
             )}
             {pool.isAutoLaunched && (
               <span className="bg-emerald-600/15 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40 font-black text-[8.5px] px-1.5 py-0.5 rounded uppercase tracking-wider shrink-0">
@@ -534,7 +546,7 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                 {distributionRate}%
               </span>
               <span className="text-[8px] font-black text-slate-600 dark:text-slate-400 uppercase tracking-tight">
-                {commissionRate}% FEE • MIN ₹{pool.minContribution}
+                FIXED ₹{fixedEntry} • {commissionRate}% FEE
               </span>
             </div>
 
@@ -745,7 +757,7 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                       {pool.isFreePool ? (
                         <>You successfully registered for this <strong>FREE trade pool</strong>. No entry fee was deducted. On win, you will receive a cash bonus of <strong className="font-mono text-indigo-600 dark:text-indigo-400">₹{pool.freeRewardAmount || 10}</strong> directly in your wallet.</>
                       ) : isCallPut ? (
-                        <>You staked <strong className="font-mono text-emerald-700 dark:text-emerald-300">₹{existingUserEntry?.amount || 0}</strong> on the <strong className="uppercase">{existingUserEntry?.side || "CALL"}</strong> side ({(existingUserEntry?.sharePercentage || 0).toFixed(1)}% of {existingUserEntry?.side || "CALL"} pool). If {existingUserEntry?.side || "CALL"} wins, {distributionRate}% of losing side stakes are split proportionally ({commissionRate}% platform commission).</>
+                        <>Fixed Entry <strong className="font-mono text-emerald-700 dark:text-emerald-300">₹{existingUserEntry?.amount || fixedEntry}</strong> is locked on the <strong className="uppercase">{existingUserEntry?.side || "CALL"}</strong> side (one equal entry per trader). If {existingUserEntry?.side || "CALL"} wins, {distributionRate}% of losing side stakes are split equally among winners ({commissionRate}% platform fee).</>
                       ) : (
                         <>You currently have <strong className="font-mono text-emerald-700 dark:text-emerald-300">₹{pool.participants[currentUser?.id || ""].amount}</strong> invested ({(pool.participants[currentUser?.id || ""].sharePercentage).toFixed(1)}% pool share). You can add more funds below to increase your investment share in this pool.</>
                       )}
@@ -755,13 +767,13 @@ export const PoolCard: React.FC<PoolCardProps> = ({
               )}
 
               {currentUser ? (
-                (!isUserParticipating || (!pool.isFreePool && remainingAmount > 0)) && (
+                (!isUserParticipating || (!pool.isFreePool && !isCallPut && remainingAmount > 0)) && (
                 <form onSubmit={handleJoin} className="bg-white dark:bg-slate-900 rounded-xl py-4 px-3 border border-slate-200/80 dark:border-slate-800 flex flex-col gap-3 shadow-2xs">
                   <div className="flex justify-between items-center">
                     <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1">
                       <Coins className="h-3.5 w-3.5 text-indigo-500" />
                       {isCallPut
-                        ? (isUserParticipating ? `Top Up ${selectedSide} Position` : "Pick Side (CALL / PUT) & Invest")
+                        ? "Pick Side (CALL / PUT) — Fixed Entry"
                         : isUserParticipating
                         ? "Add More Funds / Increase Share"
                         : pool.isFreePool
@@ -771,8 +783,8 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                     <span className="text-[10px] text-slate-400 dark:text-slate-500 font-semibold font-mono">
                       {pool.isFreePool
                         ? "Entry: Free (₹0)"
-                        : isCallPut && targetAmount <= 0
-                        ? `Min Entry: ₹${pool.minContribution}`
+                        : isCallPut
+                        ? `Fixed Entry: ₹${fixedEntry}`
                         : `Remaining Cap: ₹${remainingAmount}`}
                     </span>
                   </div>
@@ -991,8 +1003,8 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                     </div>
                   )}
 
-                  {/* Quick Preset Amount Chips for Paid Pools */}
-                  {!pool.isFreePool && (
+                  {/* Quick Preset Amount Chips for Paid Standard Pools Only (CALL/PUT uses Fixed Entry) */}
+                  {!pool.isFreePool && !isCallPut && (
                     <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
                       <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider shrink-0 mr-1">Quick:</span>
                       {[
@@ -1024,6 +1036,14 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                       <div className="flex-1 bg-indigo-50/50 dark:bg-indigo-950/20 px-3.5 py-2.5 border border-indigo-200/60 dark:border-indigo-900/40 rounded-xl flex items-center justify-between text-xs font-bold text-indigo-700 dark:text-indigo-400">
                         <span>Sponsor Entry Fee:</span>
                         <span className="font-mono font-extrabold text-sm text-indigo-600 dark:text-indigo-400">₹0 (FREE)</span>
+                      </div>
+                    ) : isCallPut ? (
+                      <div className="flex-1 bg-violet-50/60 dark:bg-violet-950/30 px-3.5 py-2.5 border border-violet-300/70 dark:border-violet-800/70 rounded-xl flex items-center justify-between text-xs font-bold text-violet-800 dark:text-violet-200">
+                        <span className="flex items-center gap-1.5">
+                          <Lock className="h-3.5 w-3.5 text-violet-500 shrink-0" />
+                          Fixed Entry Fee:
+                        </span>
+                        <span className="font-mono font-black text-sm text-violet-700 dark:text-violet-300">₹{fixedEntry}</span>
                       </div>
                     ) : (
                       <div className="relative flex-1">
@@ -1062,9 +1082,7 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                       ) : pool.isFreePool ? (
                         "Join FREE Pool"
                       ) : isCallPut ? (
-                        isUserParticipating
-                          ? `Add ₹${contribution} to ${selectedSide}`
-                          : `Join ${selectedSide} Pool (₹${contribution})`
+                        `Join ${selectedSide} (Fixed ₹${fixedEntry})`
                       ) : isUserParticipating ? (
                         `Add More Funds (+₹${contribution})`
                       ) : (
@@ -1112,10 +1130,10 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                     </label>
                   </div>
 
-                  {!pool.isFreePool && userAvailable < (isUserParticipating ? 1 : pool.minContribution) && (
+                  {!pool.isFreePool && userAvailable < (isCallPut ? fixedEntry : isUserParticipating ? 1 : pool.minContribution) && (
                     <div className="mt-1 flex items-center gap-1.5 p-2 rounded bg-amber-50 dark:bg-amber-950/20 text-amber-700 dark:text-amber-400 text-[10px] leading-snug border border-amber-100/50">
                       <AlertCircle className="h-4 w-4 shrink-0" />
-                      <span>Your available balance (₹{userAvailable.toFixed(2)}) is below the required contribution. Please deposit funds first.</span>
+                      <span>Your available balance (₹{userAvailable.toFixed(2)}) is below the required {isCallPut ? `Fixed Entry (₹${fixedEntry})` : "contribution"}. Please deposit funds first.</span>
                     </div>
                   )}
 

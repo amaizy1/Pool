@@ -218,14 +218,15 @@ export interface PoolCommissionConfig {
 
 export type CallPutAutoLaunchTrigger = "ON_SETTLE" | "ON_LOCK";
 
-export interface CallPutAutoLaunchConfig {
+export interface CallPutAutoLaunchSlot {
+  id: string;
+  name: string;
   enabled: boolean;
+  fixedEntryAmount: number; // Exact fixed entry fee per participant (₹)
   assetPair: string;
   tradingSymbol: string;
   rotatePairs: boolean;
   rotationPairs: Array<{ pair: string; symbol: string }>;
-  targetAmount: number;
-  minContribution: number;
   maxParticipants: number;
   fundingDurationSeconds: number;
   tradeDurationSeconds: PoolTradeDuration;
@@ -236,23 +237,48 @@ export interface CallPutAutoLaunchConfig {
   roundCounter?: number;
   lastLaunchedPoolId?: string;
   lastLaunchedAt?: string;
+}
+
+export interface CallPutAutoLaunchConfig {
+  enabled: boolean; // Master ON/OFF switch for all auto-launch slots
+  slots: CallPutAutoLaunchSlot[];
+  // Legacy single-slot fields kept optional for backward compatibility
+  assetPair?: string;
+  tradingSymbol?: string;
+  rotatePairs?: boolean;
+  rotationPairs?: Array<{ pair: string; symbol: string }>;
+  targetAmount?: number;
+  minContribution?: number;
+  maxParticipants?: number;
+  fundingDurationSeconds?: number;
+  tradeDurationSeconds?: PoolTradeDuration;
+  commissionRate?: number;
+  riskLevel?: RiskLevel;
+  launchTrigger?: CallPutAutoLaunchTrigger;
+  delayBetweenPoolsSeconds?: number;
+  roundCounter?: number;
+  lastLaunchedPoolId?: string;
+  lastLaunchedAt?: string;
   updatedAt?: string;
   updatedBy?: string;
 }
 
-export const DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG: CallPutAutoLaunchConfig = {
-  enabled: false,
+export const DEFAULT_AUTO_LAUNCH_ROTATION_PAIRS = [
+  { pair: "BTC / USDT (Bitcoin)", symbol: "BINANCE:BTCUSDT" },
+  { pair: "EUR / USD (Euro / Dollar)", symbol: "FX:EURUSD" },
+  { pair: "XAU / USD (Gold)", symbol: "OANDA:XAUUSD" },
+  { pair: "ETH / USDT (Ethereum)", symbol: "BINANCE:ETHUSDT" }
+];
+
+export const DEFAULT_CALL_PUT_AUTO_LAUNCH_SLOT: CallPutAutoLaunchSlot = {
+  id: "slot_default_50",
+  name: "₹50 Quick CALL/PUT",
+  enabled: true,
+  fixedEntryAmount: 50,
   assetPair: "BTC / USDT (Bitcoin)",
   tradingSymbol: "BINANCE:BTCUSDT",
   rotatePairs: false,
-  rotationPairs: [
-    { pair: "BTC / USDT (Bitcoin)", symbol: "BINANCE:BTCUSDT" },
-    { pair: "EUR / USD (Euro / Dollar)", symbol: "FX:EURUSD" },
-    { pair: "XAU / USD (Gold)", symbol: "OANDA:XAUUSD" },
-    { pair: "ETH / USDT (Ethereum)", symbol: "BINANCE:ETHUSDT" }
-  ],
-  targetAmount: 5000,
-  minContribution: 50,
+  rotationPairs: DEFAULT_AUTO_LAUNCH_ROTATION_PAIRS,
   maxParticipants: 50,
   fundingDurationSeconds: 120,
   tradeDurationSeconds: 60,
@@ -260,6 +286,12 @@ export const DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG: CallPutAutoLaunchConfig = {
   riskLevel: "MEDIUM",
   launchTrigger: "ON_SETTLE",
   delayBetweenPoolsSeconds: 3,
+  roundCounter: 0
+};
+
+export const DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG: CallPutAutoLaunchConfig = {
+  enabled: false,
+  slots: [DEFAULT_CALL_PUT_AUTO_LAUNCH_SLOT],
   roundCounter: 0
 };
 
@@ -301,6 +333,7 @@ export interface TradePool {
 
   // CALL/PUT Winner-Loser Pari-Mutuel Pool fields
   isCallPutPool?: boolean;
+  fixedEntryAmount?: number; // Exact fixed entry fee per user for CALL/PUT pools (every participant invests the same fixed amount)
   commissionRate?: number; // Platform commission % deducted from losing pool (default 5%)
   callTotal?: number; // Total amount staked on CALL side
   putTotal?: number; // Total amount staked on PUT side
@@ -325,6 +358,7 @@ export interface TradePool {
   timeframe?: string; // e.g. "30S", "1M", "3M", "5M"
   riskLevel?: RiskLevel; // "NO_RISK" | "LOW" | "MEDIUM" | "HIGH"
   isAutoLaunched?: boolean;
+  autoLaunchSlotId?: string;
   autoLaunchRound?: number;
 }
 

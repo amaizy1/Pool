@@ -55,8 +55,10 @@ export const TradingViewChartModal: React.FC<TradingViewChartModalProps> = ({
   const [isFullWidth, setIsFullWidth] = useState(false);
 
   // Trade placement state inside shared live chart modal
-  const minAmt = pool ? pool.minContribution.toString() : "100";
-  const [tradeAmount, setTradeAmount] = useState<string>(minAmt);
+  const fixedEntry = pool?.isCallPutPool
+    ? Math.max(1, Number(pool.fixedEntryAmount ?? pool.minContribution ?? 50))
+    : (pool ? pool.minContribution : 100);
+  const [tradeAmount, setTradeAmount] = useState<string>(fixedEntry.toString());
   const existingChartSide = pool && currentUser ? pool.participants?.[currentUser.id]?.side : undefined;
   const [chartSide, setChartSide] = useState<"CALL" | "PUT">(existingChartSide === "PUT" ? "PUT" : "CALL");
   const [riskConfirmed, setRiskConfirmed] = useState(false);
@@ -168,7 +170,12 @@ export const TradingViewChartModal: React.FC<TradingViewChartModalProps> = ({
       return;
     }
 
-    const amt = pool.isFreePool ? 0 : parseInt(tradeAmount);
+    if (pool.isCallPutPool && isUserParticipating) {
+      setTradeError(`You already joined this CALL/PUT pool on ${existingChartSide || "CALL"} (Fixed Entry ₹${fixedEntry}).`);
+      return;
+    }
+
+    const amt = pool.isFreePool ? 0 : pool.isCallPutPool ? fixedEntry : parseInt(tradeAmount);
     if (!pool.isFreePool) {
       if (isNaN(amt) || amt <= 0) {
         setTradeError("Please enter a valid trade amount.");
@@ -330,11 +337,26 @@ export const TradingViewChartModal: React.FC<TradingViewChartModalProps> = ({
         {/* Direct Trade Placement Bar inside Chart Modal (only while Funding is OPEN) */}
         {pool && currentUser && isPoolWaiting && (
           <div className="p-3 bg-slate-950 border-t border-slate-800 shrink-0">
+            {pool.isCallPutPool && isUserParticipating ? (
+              <div className="flex items-center justify-between gap-2 flex-wrap px-3 py-2.5 bg-emerald-950/40 border border-emerald-800/70 rounded-xl text-xs">
+                <div className="flex items-center gap-2 text-emerald-300 font-bold">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                  <span>
+                    Joined <strong className="uppercase">{existingChartSide || "CALL"}</strong> • Fixed Entry <strong className="font-mono">₹{fixedEntry}</strong> Locked
+                  </span>
+                </div>
+                <span className="text-[11px] font-mono text-slate-400">
+                  1 Entry per Trader • Waiting for Pool Start
+                </span>
+              </div>
+            ) : (
             <form onSubmit={handlePlaceTradeFromChart} className="flex flex-col gap-2">
               <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
                 <div className="flex items-center gap-2">
                   <Zap className="h-4 w-4 text-amber-400 animate-pulse shrink-0" />
-                  <span className="font-bold text-white text-xs">Join Pool from Shared Live Chart</span>
+                  <span className="font-bold text-white text-xs">
+                    {pool.isCallPutPool ? `Join CALL/PUT Pool (Fixed ₹${fixedEntry})` : "Join Pool from Shared Live Chart"}
+                  </span>
                   {isUserParticipating && (
                     <span className="bg-emerald-950/80 text-emerald-400 border border-emerald-800 text-[10px] font-extrabold px-2 py-0.5 rounded-full uppercase">
                       ✓ Joined
@@ -365,10 +387,9 @@ export const TradingViewChartModal: React.FC<TradingViewChartModalProps> = ({
                   <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
-                      disabled={!!existingChartSide && existingChartSide !== "CALL"}
                       onClick={() => setChartSide("CALL")}
-                      className={`px-3 py-2 rounded-xl text-xs font-black cursor-pointer disabled:opacity-40 ${
-                        (existingChartSide || chartSide) === "CALL"
+                      className={`px-3 py-2 rounded-xl text-xs font-black cursor-pointer ${
+                        chartSide === "CALL"
                           ? "bg-emerald-600 text-white"
                           : "bg-slate-800 text-emerald-400"
                       }`}
@@ -377,10 +398,9 @@ export const TradingViewChartModal: React.FC<TradingViewChartModalProps> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={!!existingChartSide && existingChartSide !== "PUT"}
                       onClick={() => setChartSide("PUT")}
-                      className={`px-3 py-2 rounded-xl text-xs font-black cursor-pointer disabled:opacity-40 ${
-                        (existingChartSide || chartSide) === "PUT"
+                      className={`px-3 py-2 rounded-xl text-xs font-black cursor-pointer ${
+                        chartSide === "PUT"
                           ? "bg-rose-600 text-white"
                           : "bg-slate-800 text-rose-400"
                       }`}
@@ -389,7 +409,19 @@ export const TradingViewChartModal: React.FC<TradingViewChartModalProps> = ({
                     </button>
                   </div>
                 )}
-                {!pool.isFreePool ? (
+                {pool.isFreePool ? (
+                  <div className="text-xs font-bold text-emerald-400 bg-emerald-950/50 border border-emerald-800 px-3 py-2 rounded-xl flex-1">
+                    Free Entry Trade (₹0 Fee)
+                  </div>
+                ) : pool.isCallPutPool ? (
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 bg-violet-950/50 border border-violet-700/70 rounded-xl flex-1 text-xs font-bold text-violet-200">
+                    <span className="flex items-center gap-1.5">
+                      <Lock className="h-3.5 w-3.5 text-violet-400 shrink-0" />
+                      Fixed Entry Fee
+                    </span>
+                    <span className="font-mono font-black text-amber-300">₹{fixedEntry}</span>
+                  </div>
+                ) : (
                   <div className="flex items-center gap-1.5 flex-1 min-w-0">
                     <div className="relative flex-1">
                       <span className="absolute left-3 top-2.5 text-slate-500 font-mono text-xs font-bold">₹</span>
@@ -415,10 +447,6 @@ export const TradingViewChartModal: React.FC<TradingViewChartModalProps> = ({
                       ))}
                     </div>
                   </div>
-                ) : (
-                  <div className="text-xs font-bold text-emerald-400 bg-emerald-950/50 border border-emerald-800 px-3 py-2 rounded-xl flex-1">
-                    Free Entry Trade (₹0 Fee)
-                  </div>
                 )}
 
                 <label className="flex items-center gap-1.5 text-[10.5px] text-slate-400 cursor-pointer select-none shrink-0 py-1 sm:py-0">
@@ -437,10 +465,19 @@ export const TradingViewChartModal: React.FC<TradingViewChartModalProps> = ({
                   className="py-2.5 px-5 bg-indigo-600 hover:bg-indigo-500 active:scale-95 text-white text-xs font-extrabold rounded-xl transition-all shadow-md cursor-pointer shrink-0 disabled:opacity-50 flex items-center justify-center gap-1.5"
                 >
                   <TrendingUp className="h-4 w-4" />
-                  <span>{isPlacingTrade ? "Executing..." : (isUserParticipating ? "Add More Funds" : "Place Trade Now")}</span>
+                  <span>
+                    {isPlacingTrade
+                      ? "Executing..."
+                      : pool.isCallPutPool
+                      ? `Join ${chartSide} (₹${fixedEntry})`
+                      : isUserParticipating
+                      ? "Add More Funds"
+                      : "Place Trade Now"}
+                  </span>
                 </button>
               </div>
             </form>
+            )}
           </div>
         )}
 
