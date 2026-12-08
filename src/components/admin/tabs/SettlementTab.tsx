@@ -75,6 +75,8 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
   const [isTogglingAutoLaunch, setIsTogglingAutoLaunch] = useState(false);
   const [triggeringSlotId, setTriggeringSlotId] = useState<string | null>(null);
   const [showAutoSettings, setShowAutoSettings] = useState(true);
+  // Raw string drafts for slot numeric inputs so users can fully clear digits on backspace before typing a new number
+  const [slotNumDrafts, setSlotNumDrafts] = useState<Record<string, string>>({});
 
   // Per-pool live commission override map (poolId -> string input)
   const [poolCommOverrides, setPoolCommOverrides] = useState<Record<string, string>>({});
@@ -252,6 +254,69 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
       ...prev,
       slots: (prev.slots || []).map((s) => (s.id === slotId ? { ...s, ...patch } : s))
     }));
+  };
+
+  type SlotNumericField =
+    | "fixedEntryAmount"
+    | "fundingDurationSeconds"
+    | "maxParticipants"
+    | "commissionRate"
+    | "delayBetweenPoolsSeconds";
+
+  const getSlotNumInputVal = (slot: CallPutAutoLaunchSlot, field: SlotNumericField): string => {
+    const key = `${slot.id}:${field}`;
+    return key in slotNumDrafts ? slotNumDrafts[key] : String(slot[field]);
+  };
+
+  const handleSlotNumChange = (
+    slotId: string,
+    field: SlotNumericField,
+    raw: string,
+    allowDecimal: boolean = false
+  ) => {
+    const cleaned = allowDecimal
+      ? raw.replace(/[^0-9.]/g, "")
+      : raw.replace(/[^0-9]/g, "");
+    const key = `${slotId}:${field}`;
+    setSlotNumDrafts((prev) => ({ ...prev, [key]: cleaned }));
+    if (cleaned !== "" && cleaned !== ".") {
+      const parsed = Number(cleaned);
+      if (Number.isFinite(parsed)) {
+        handleUpdateAutoSlot(slotId, { [field]: parsed } as Partial<CallPutAutoLaunchSlot>);
+      }
+    }
+  };
+
+  const handleSlotNumBlur = (
+    slot: CallPutAutoLaunchSlot,
+    field: SlotNumericField,
+    min: number,
+    max: number,
+    fallback: number
+  ) => {
+    const key = `${slot.id}:${field}`;
+    const raw = key in slotNumDrafts ? slotNumDrafts[key] : String(slot[field]);
+    const parsed = Number(raw);
+    const clamped =
+      raw.trim() === "" || !Number.isFinite(parsed)
+        ? fallback
+        : Math.min(max, Math.max(min, parsed));
+    handleUpdateAutoSlot(slot.id, { [field]: clamped } as Partial<CallPutAutoLaunchSlot>);
+    setSlotNumDrafts((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const setSlotNumPreset = (slotId: string, field: SlotNumericField, value: number) => {
+    const key = `${slotId}:${field}`;
+    setSlotNumDrafts((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    handleUpdateAutoSlot(slotId, { [field]: value } as Partial<CallPutAutoLaunchSlot>);
   };
 
   const handleRemoveAutoSlot = (slotId: string) => {
@@ -827,14 +892,17 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
                           Fixed Entry Fee (₹) *
                         </label>
                         <input
-                          type="number"
-                          min={1}
-                          max={1000000}
-                          value={slot.fixedEntryAmount}
-                          onChange={(e) => {
-                            const nextFee = Math.max(1, Number(e.target.value) || 1);
-                            handleUpdateAutoSlot(slot.id, { fixedEntryAmount: nextFee });
-                          }}
+                          type="text"
+                          inputMode="numeric"
+                          value={getSlotNumInputVal(slot, "fixedEntryAmount")}
+                          onFocus={(e) => e.target.select()}
+                          onChange={(e) =>
+                            handleSlotNumChange(slot.id, "fixedEntryAmount", e.target.value, false)
+                          }
+                          onBlur={() =>
+                            handleSlotNumBlur(slot, "fixedEntryAmount", 1, 1000000, 50)
+                          }
+                          placeholder="Enter amount"
                           className="w-full bg-amber-50/50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded-xl px-3 py-2 text-xs font-black font-mono text-slate-900 dark:text-slate-100"
                         />
                         <div className="flex items-center gap-1 mt-1.5 flex-wrap">
@@ -842,7 +910,7 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
                             <button
                               key={fee}
                               type="button"
-                              onClick={() => handleUpdateAutoSlot(slot.id, { fixedEntryAmount: fee })}
+                              onClick={() => setSlotNumPreset(slot.id, "fixedEntryAmount", fee)}
                               className={`px-1.5 py-0.5 text-[10px] font-mono font-bold rounded-md cursor-pointer ${
                                 slot.fixedEntryAmount === fee
                                   ? "bg-amber-600 text-white"
@@ -899,15 +967,17 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
                           Joining Window (Sec)
                         </label>
                         <input
-                          type="number"
-                          min={30}
-                          max={86400}
-                          value={slot.fundingDurationSeconds}
+                          type="text"
+                          inputMode="numeric"
+                          value={getSlotNumInputVal(slot, "fundingDurationSeconds")}
+                          onFocus={(e) => e.target.select()}
                           onChange={(e) =>
-                            handleUpdateAutoSlot(slot.id, {
-                              fundingDurationSeconds: Math.max(30, Number(e.target.value) || 30)
-                            })
+                            handleSlotNumChange(slot.id, "fundingDurationSeconds", e.target.value, false)
                           }
+                          onBlur={() =>
+                            handleSlotNumBlur(slot, "fundingDurationSeconds", 30, 86400, 60)
+                          }
+                          placeholder="Seconds"
                           className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
                         />
                         <div className="flex items-center gap-1 mt-1.5 flex-wrap">
@@ -921,7 +991,7 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
                             <button
                               key={opt.l}
                               type="button"
-                              onClick={() => handleUpdateAutoSlot(slot.id, { fundingDurationSeconds: opt.s })}
+                              onClick={() => setSlotNumPreset(slot.id, "fundingDurationSeconds", opt.s)}
                               className={`px-1.5 py-0.5 text-[10px] font-bold rounded-md cursor-pointer ${
                                 slot.fundingDurationSeconds === opt.s
                                   ? "bg-indigo-600 text-white"
@@ -982,15 +1052,17 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
                           Max Traders (Cap ₹{slotMaxPool.toLocaleString()})
                         </label>
                         <input
-                          type="number"
-                          min={2}
-                          max={1000}
-                          value={slot.maxParticipants}
+                          type="text"
+                          inputMode="numeric"
+                          value={getSlotNumInputVal(slot, "maxParticipants")}
+                          onFocus={(e) => e.target.select()}
                           onChange={(e) =>
-                            handleUpdateAutoSlot(slot.id, {
-                              maxParticipants: Math.max(2, Number(e.target.value) || 50)
-                            })
+                            handleSlotNumChange(slot.id, "maxParticipants", e.target.value, false)
                           }
+                          onBlur={() =>
+                            handleSlotNumBlur(slot, "maxParticipants", 2, 1000, 50)
+                          }
+                          placeholder="50"
                           className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
                         />
                       </div>
@@ -1001,16 +1073,23 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
                           Commission % ({slotDistRate}% Winners)
                         </label>
                         <input
-                          type="number"
-                          step="0.5"
-                          min={MIN_POOL_COMMISSION_RATE}
-                          max={MAX_POOL_COMMISSION_RATE}
-                          value={slot.commissionRate}
+                          type="text"
+                          inputMode="decimal"
+                          value={getSlotNumInputVal(slot, "commissionRate")}
+                          onFocus={(e) => e.target.select()}
                           onChange={(e) =>
-                            handleUpdateAutoSlot(slot.id, {
-                              commissionRate: Number(e.target.value) || 0
-                            })
+                            handleSlotNumChange(slot.id, "commissionRate", e.target.value, true)
                           }
+                          onBlur={() =>
+                            handleSlotNumBlur(
+                              slot,
+                              "commissionRate",
+                              MIN_POOL_COMMISSION_RATE,
+                              MAX_POOL_COMMISSION_RATE,
+                              DEFAULT_POOL_COMMISSION_RATE
+                            )
+                          }
+                          placeholder="5"
                           className="w-full bg-violet-50/40 dark:bg-violet-950/30 border border-violet-300 dark:border-violet-800 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
                         />
                       </div>
@@ -1022,15 +1101,17 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
                             Gap (Sec)
                           </label>
                           <input
-                            type="number"
-                            min={0}
-                            max={300}
-                            value={slot.delayBetweenPoolsSeconds}
+                            type="text"
+                            inputMode="numeric"
+                            value={getSlotNumInputVal(slot, "delayBetweenPoolsSeconds")}
+                            onFocus={(e) => e.target.select()}
                             onChange={(e) =>
-                              handleUpdateAutoSlot(slot.id, {
-                                delayBetweenPoolsSeconds: Math.max(0, Number(e.target.value) || 0)
-                              })
+                              handleSlotNumChange(slot.id, "delayBetweenPoolsSeconds", e.target.value, false)
                             }
+                            onBlur={() =>
+                              handleSlotNumBlur(slot, "delayBetweenPoolsSeconds", 0, 300, 0)
+                            }
+                            placeholder="0"
                             className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-2 text-xs font-bold text-slate-900 dark:text-slate-100"
                           />
                         </div>
