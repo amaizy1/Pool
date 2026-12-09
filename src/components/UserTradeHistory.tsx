@@ -1,27 +1,27 @@
 import React, { useState } from "react";
 import { UserProfile, TradePool } from "../types";
-import { 
-  TrendingUp, 
-  Clock, 
-  CheckCircle2, 
-  AlertCircle,
+import {
   ArrowUpRight,
   ArrowDownRight,
-  ShieldCheck,
-  Percent,
-  Compass
+  Compass,
+  Eye,
+  Users
 } from "lucide-react";
+import { CallPutHistoryDetailsModal } from "./CallPutHistoryDetailsModal";
 
 interface UserTradeHistoryProps {
   currentUser: UserProfile | null;
   pools: TradePool[];
+  allUsers?: UserProfile[];
 }
 
 export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
   currentUser,
   pools,
+  allUsers
 }) => {
   const [filterStatus, setFilterStatus] = useState<string>("ALL");
+  const [selectedDetailPoolId, setSelectedDetailPoolId] = useState<string | null>(null);
 
   if (!currentUser) {
     return (
@@ -32,23 +32,31 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
   }
 
   // Filter pools where current user is/was a participant
-  const personalPools = pools.filter(pool => !!pool.participants[currentUser.id]);
+  const personalPools = pools.filter((pool) => !!pool.participants[currentUser.id]);
 
   // Apply filters
-  const filteredPools = filterStatus === "ALL" 
-    ? personalPools 
-    : personalPools.filter(pool => pool.status === filterStatus);
+  const filteredPools =
+    filterStatus === "ALL"
+      ? personalPools
+      : personalPools.filter((pool) => pool.status === filterStatus);
+
+  const selectedDetailPool = selectedDetailPoolId
+    ? pools.find((p) => p.id === selectedDetailPoolId) || null
+    : null;
 
   return (
-    <div id="user-trade-history" className="bg-white dark:bg-slate-900 rounded-none border-0 border-b border-slate-200 dark:border-slate-800 py-5 px-3.5 sm:px-5 shadow-none flex flex-col gap-4 w-full">
+    <div
+      id="user-trade-history"
+      className="bg-white dark:bg-slate-900 rounded-none border-0 border-b border-slate-200 dark:border-slate-800 py-5 px-3.5 sm:px-5 shadow-none flex flex-col gap-4 w-full"
+    >
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-bold text-slate-800 dark:text-slate-150 font-display flex items-center gap-2">
+          <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 font-display flex items-center gap-2">
             <Compass className="h-5 w-5 text-indigo-500" />
             My Fractional Trades Portfolio
           </h2>
-          <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">
-            Your personal investment stakes, trade directions, and settlement payouts.
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+            Tap any trade or click Details to view full traders count, win division, winners & losers list.
           </p>
         </div>
 
@@ -69,14 +77,18 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
 
       {filteredPools.length === 0 ? (
         <div className="text-center py-10 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl bg-slate-50/10">
-          <p className="text-xs text-slate-400 dark:text-slate-500 italic">No personal trades logged under this filter.</p>
-          <p className="text-[10px] text-slate-400 mt-1">Join any active or waiting trade pool above to start your ledger track.</p>
+          <p className="text-xs text-slate-400 dark:text-slate-500 italic">
+            No personal trades logged under this filter.
+          </p>
+          <p className="text-[10px] text-slate-400 mt-1">
+            Join any active or waiting trade pool above to start your ledger track.
+          </p>
         </div>
       ) : (
-        <div className="border border-slate-100 dark:border-slate-800 rounded-xl overflow-hidden overflow-x-auto max-h-[280px] overflow-y-auto scrollbar-thin">
-          <table className="w-full text-left text-xs min-w-[740px]">
+        <div className="border border-slate-200/80 dark:border-slate-800 rounded-xl overflow-hidden overflow-x-auto max-h-[380px] overflow-y-auto scrollbar-thin">
+          <table className="w-full text-left text-xs min-w-[780px]">
             <thead className="sticky top-0 z-10">
-              <tr className="bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 font-bold border-b border-slate-100 dark:border-slate-800/80 whitespace-nowrap">
+              <tr className="bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 font-bold border-b border-slate-200/80 dark:border-slate-800/80 whitespace-nowrap">
                 <th className="px-4 py-3">Pool ID / Date</th>
                 <th className="px-4 py-3">Direction</th>
                 <th className="px-4 py-3 text-right">My Investment</th>
@@ -84,7 +96,7 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
                 <th className="px-4 py-3 text-right">Loss / Profit</th>
                 <th className="px-4 py-3 text-right">Commission</th>
                 <th className="px-4 py-3 text-right">Final Payout</th>
-                <th className="px-4 py-3 text-center">Status</th>
+                <th className="px-4 py-3 text-center">Status & Details</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-slate-700 dark:text-slate-300 font-mono text-[11px]">
@@ -94,9 +106,16 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
                 const isRefunded = pool.status === "REFUNDED";
                 const isFree = pool.isFreePool;
                 const isCallPut = !!pool.isCallPutPool;
-                const cpBreakdown = isCallPut ? pool.outcome?.callPutSettlement?.userBreakdowns?.[currentUser.id] : undefined;
-                const userSide = isCallPut ? (participant?.side || cpBreakdown?.side || "CALL") : pool.tradeType;
-                
+                const cpBreakdown = isCallPut
+                  ? pool.outcome?.callPutSettlement?.userBreakdowns?.[currentUser.id]
+                  : undefined;
+                const userSide = isCallPut
+                  ? participant?.side || cpBreakdown?.side || "CALL"
+                  : pool.tradeType;
+
+                const totalTraders =
+                  Object.keys(pool.participants || {}).length || pool.participantsCount || 0;
+
                 // Calculate proportional gain/loss & commission transparently
                 let profitLossShare = 0;
                 let commissionPaid: number | null = null;
@@ -108,7 +127,9 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
                     commissionPaid = cpBreakdown.commission;
                     totalPayout = cpBreakdown.finalPayout;
                   } else if (isFree) {
-                    profitLossShare = pool.outcome.isProfit ? (pool.freeRewardAmount || 10) : 0;
+                    profitLossShare = pool.outcome.isProfit
+                      ? pool.freeRewardAmount || 10
+                      : 0;
                     totalPayout = profitLossShare;
                   } else {
                     const targetAmt = pool.targetAmount || 1;
@@ -121,17 +142,42 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
                   totalPayout = participant?.amount || 0;
                 }
 
-                const sharePct = isFree 
-                  ? (100 / Math.max(1, pool.participantsCount)) 
+                const sharePct = isFree
+                  ? 100 / Math.max(1, pool.participantsCount)
                   : cpBreakdown
                   ? cpBreakdown.winningSideSharePct
-                  : (participant?.sharePercentage || 0);
+                  : participant?.sharePercentage || 0;
+
+                const isDrawResult =
+                  isCompleted &&
+                  (pool.outcome?.isDraw ||
+                    pool.outcome?.winningSide === "DRAW" ||
+                    pool.outcome?.callPutSettlement?.isDraw);
+                const isUserWin =
+                  isCompleted &&
+                  !isDrawResult &&
+                  (cpBreakdown ? cpBreakdown.isWinner : !!pool.outcome?.isProfit);
+                const statusLabel = isCompleted
+                  ? isDrawResult
+                    ? "DRAW"
+                    : cpBreakdown && pool.outcome?.callPutSettlement?.isNoOpponentRefund
+                    ? "REFUNDED"
+                    : isUserWin
+                    ? "WIN"
+                    : "LOSS"
+                  : pool.status;
 
                 return (
-                  <tr key={pool.id} className="hover:bg-slate-50/40 dark:hover:bg-slate-950/20 transition-colors">
+                  <tr
+                    key={pool.id}
+                    onClick={() => setSelectedDetailPoolId(pool.id)}
+                    className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors cursor-pointer"
+                  >
                     <td className="px-4 py-3 font-sans">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="font-bold text-slate-800 dark:text-slate-200 block truncate max-w-[120px]">{pool.id}</span>
+                        <span className="font-bold text-slate-800 dark:text-slate-200 block truncate max-w-[130px]">
+                          {pool.assetPair || pool.id}
+                        </span>
                         {isFree && (
                           <span className="bg-indigo-500 text-white font-extrabold text-[8px] px-1 py-0.2 rounded uppercase">
                             FREE
@@ -143,25 +189,41 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
                           </span>
                         )}
                       </div>
-                      <span className="text-[9px] text-slate-400 dark:text-slate-500 mt-0.5 block font-mono">
-                        {new Date(pool.createdAt).toLocaleDateString()} at {new Date(pool.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                      <span className="text-[9.5px] text-slate-400 dark:text-slate-500 mt-0.5 flex items-center gap-1.5 font-mono">
+                        <span>
+                          {new Date(pool.createdAt).toLocaleDateString()} at{" "}
+                          {new Date(pool.createdAt).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit"
+                          })}
+                        </span>
+                        <span>•</span>
+                        <span className="inline-flex items-center gap-0.5 text-slate-500 dark:text-slate-400">
+                          <Users className="h-2.5 w-2.5" /> {totalTraders}
+                        </span>
                       </span>
                       {typeof (pool.entryPrice ?? pool.outcome?.entryPrice) === "number" && (
                         <span className="text-[9px] text-indigo-600 dark:text-indigo-400 mt-0.5 block font-mono">
-                          Entry {(pool.entryPrice ?? pool.outcome?.entryPrice)}
+                          Entry {pool.entryPrice ?? pool.outcome?.entryPrice}
                           {typeof (pool.exitPrice ?? pool.outcome?.exitPrice) === "number"
-                            ? ` → Close ${(pool.exitPrice ?? pool.outcome?.exitPrice)}`
+                            ? ` → Close ${pool.exitPrice ?? pool.outcome?.exitPrice}`
                             : ""}
                         </span>
                       )}
                     </td>
                     <td className="px-4 py-3 font-sans">
-                      <span className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded text-[10px] font-bold ${
-                        userSide === "CALL"
-                          ? "bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 border border-emerald-100/30"
-                          : "bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-400 border border-rose-100/30"
-                      }`}>
-                        {userSide === "CALL" ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
+                      <span
+                        className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded text-[10px] font-bold ${
+                          userSide === "CALL"
+                            ? "bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 border border-emerald-100/30"
+                            : "bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-400 border border-rose-100/30"
+                        }`}
+                      >
+                        {userSide === "CALL" ? (
+                          <ArrowUpRight className="h-3 w-3" />
+                        ) : (
+                          <ArrowDownRight className="h-3 w-3" />
+                        )}
                         {userSide}
                       </span>
                     </td>
@@ -171,16 +233,22 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
                     <td className="px-4 py-3 text-right text-slate-500">
                       {sharePct.toFixed(1)}%
                     </td>
-                    <td className={`px-4 py-3 text-right font-bold ${
-                      !isCompleted
-                        ? "text-slate-400"
-                        : profitLossShare > 0
+                    <td
+                      className={`px-4 py-3 text-right font-bold ${
+                        !isCompleted
+                          ? "text-slate-400"
+                          : profitLossShare > 0
                           ? "text-emerald-600 dark:text-emerald-400"
                           : profitLossShare < 0
                           ? "text-rose-600 dark:text-rose-400"
                           : "text-slate-500"
-                    }`}>
-                      {!isCompleted ? "—" : (profitLossShare > 0 ? "+" : profitLossShare < 0 ? "-" : "") + "₹" + Math.abs(profitLossShare).toFixed(2)}
+                      }`}
+                    >
+                      {!isCompleted
+                        ? "—"
+                        : (profitLossShare > 0 ? "+" : profitLossShare < 0 ? "-" : "") +
+                          "₹" +
+                          Math.abs(profitLossShare).toFixed(2)}
                     </td>
                     <td className="px-4 py-3 text-right text-amber-600 dark:text-amber-400 font-semibold">
                       {commissionPaid !== null
@@ -190,30 +258,16 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
                         : "—"}
                     </td>
                     <td className="px-4 py-3 text-right font-extrabold text-slate-800 dark:text-slate-200">
-                      {isCompleted ? `₹${totalPayout.toFixed(2)}` : isRefunded ? `₹${(participant?.amount || 0).toFixed(2)}` : "—"}
+                      {isCompleted
+                        ? `₹${totalPayout.toFixed(2)}`
+                        : isRefunded
+                        ? `₹${(participant?.amount || 0).toFixed(2)}`
+                        : "—"}
                     </td>
                     <td className="px-4 py-3 text-center font-sans">
-                      {(() => {
-                        const isDrawResult =
-                          isCompleted &&
-                          (pool.outcome?.isDraw ||
-                            pool.outcome?.winningSide === "DRAW" ||
-                            pool.outcome?.callPutSettlement?.isDraw);
-                        const isUserWin =
-                          isCompleted &&
-                          !isDrawResult &&
-                          (cpBreakdown ? cpBreakdown.isWinner : !!pool.outcome?.isProfit);
-                        const statusLabel = isCompleted
-                          ? isDrawResult
-                            ? "DRAW"
-                            : cpBreakdown && pool.outcome?.callPutSettlement?.isNoOpponentRefund
-                            ? "REFUNDED"
-                            : isUserWin
-                            ? "WIN"
-                            : "LOSS"
-                          : pool.status;
-                        return (
-                          <span className={`inline-block px-2 py-0.5 text-[9px] font-bold uppercase rounded ${
+                      <div className="flex flex-col items-center gap-1.5">
+                        <span
+                          className={`inline-block px-2 py-0.5 text-[9px] font-bold uppercase rounded ${
                             pool.status === "WAITING"
                               ? "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 border border-amber-100/30"
                               : pool.status === "ACTIVE"
@@ -225,11 +279,22 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
                                 ? "bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300"
                                 : "bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300"
                               : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400"
-                          }`}>
-                            {statusLabel}
-                          </span>
-                        );
-                      })()}
+                          }`}
+                        >
+                          {statusLabel}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedDetailPoolId(pool.id);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Eye className="h-2.5 w-2.5" />
+                          Details ({totalTraders})
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -238,6 +303,13 @@ export const UserTradeHistory: React.FC<UserTradeHistoryProps> = ({
           </table>
         </div>
       )}
+
+      <CallPutHistoryDetailsModal
+        pool={selectedDetailPool}
+        currentUser={currentUser}
+        allUsers={allUsers}
+        onClose={() => setSelectedDetailPoolId(null)}
+      />
     </div>
   );
 };

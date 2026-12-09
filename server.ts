@@ -24,6 +24,7 @@ import {
   calculateCallPutPoolSettlement,
   DEFAULT_POOL_COMMISSION_RATE,
   normalizeCommissionRate,
+  PLATFORM_COUNTERPARTY_UID,
   isPlatformCounterpartyParticipant
 } from "./src/utils/callPutPoolMath.ts";
 
@@ -1776,7 +1777,7 @@ async function startTradePoolAuthoritative(poolId: string): Promise<PoolStartRes
         const startedIso = new Date(nowMs).toISOString();
         const expiresIso = new Date(nowMs + durationSec * 1000).toISOString();
 
-        transaction.update(poolRef, {
+        const startUpdatePayload: Record<string, any> = {
           status: "ACTIVE",
           participantsLockedAt: startedIso,
           tradeStartedAt: startedIso,
@@ -1784,7 +1785,23 @@ async function startTradePoolAuthoritative(poolId: string): Promise<PoolStartRes
           tradeDurationSeconds: durationSec,
           entryPrice: liveEntryPrice,
           priceSource
-        });
+        };
+
+        // Server-side guarantee: if real users exist on BOTH CALL and PUT, always strip any leftover platform counterparty before locking
+        if (cur.isCallPutPool && cur.participants) {
+          const cleaned = stripPlatformIfBothRealSides(cur.participants);
+          if (cleaned.changed) {
+            startUpdatePayload.participants = cleaned.participants;
+            startUpdatePayload.participantsCount = cleaned.participantsCount;
+            startUpdatePayload.totalCollected = cleaned.totalCollected;
+            startUpdatePayload.callTotal = cleaned.callTotal;
+            startUpdatePayload.putTotal = cleaned.putTotal;
+            startUpdatePayload.callParticipantsCount = cleaned.callParticipantsCount;
+            startUpdatePayload.putParticipantsCount = cleaned.putParticipantsCount;
+          }
+        }
+
+        transaction.update(poolRef, startUpdatePayload);
 
         txResult = {
           ok: true,
@@ -2184,6 +2201,183 @@ async function settleTradePoolAuthoritative(poolId: string): Promise<PoolSettleR
   return work;
 }
 
+const poolReconcileInFlight = new Set<string>();
+
+function stripPlatformIfBothRealSides(participantsMap: Record<string, any> | undefined): {
+  changed: boolean;
+  participants: Record<string, any>;
+  participantsCount: number;
+  totalCollected: number;
+  callTotal: number;
+  putTotal: number;
+  callParticipantsCount: number;
+  putParticipantsCount: number;
+  realCallCount: number;
+  realPutCount: number;
+  hasPlatform: boolean;
+} {
+  const nextParticipants: Record<string, any> = { ...(participantsMap || {}) };
+  let realCallCount = 0;
+  let realPutCount = 0;
+  let hasPlatform = false;
+
+  for (const [uid, entry] of Object.entries(nextParticipants)) {
+    if (!entry) continue;
+    if (isPlatformCounterpartyParticipant(uid, entry)) {
+      hasPlatform = true;
+      continue;
+    }
+    const side = entry.side === "PUT" ? "PUT" : "CALL";
+    if (side === "CALL") realCallCount += 1;
+    else realPutCount += 1;
+  }
+
+  let changed = false;
+  if (realCallCount > 0 && realPutCount > 0 && hasPlatform) {
+    for (const uid of Object.keys(nextParticipants)) {
+      if (isPlatformCounterpartyParticipant(uid, nextParticipants[uid])) {
+        delete nextParticipants[uid];
+        changed = true;
+      }
+    }
+    hasPlatform = false;
+  }
+
+  let callTotal = 0;
+  let putTotal = 0;
+  let callParticipantsCount = 0;
+  let putParticipantsCount = 0;
+
+  for (const uid of Object.keys(nextParticipants)) {
+    const entry = nextParticipants[uid];
+    if (!entry) continue;
+    const amt = Number(entry.amount || 0);
+    const side = entry.side === "PUT" ? "PUT" : "CALL";
+    if (side === "CALL") {
+      callTotal += amt;
+      callParticipantsCount += 1;
+    } else {
+      putTotal += amt;
+      putParticipantsCount += 1;
+    }
+  }
+
+  callTotal = Math.round(callTotal * 100) / 100;
+  putTotal = Math.round(putTotal * 100) / 100;
+  const totalCollected = Math.round((callTotal + putTotal) * 100) / 100;
+  const participantsCount = Object.keys(nextParticipants).length;
+
+  for (const uid of Object.keys(nextParticipants)) {
+    const entry = nextParticipants[uid];
+    if (!entry) continue;
+    const side = entry.side === "PUT" ? "PUT" : "CALL";
+    const denom = side === "CALL" ? callTotal : putTotal;
+    nextParticipants[uid] = {
+      ...entry,
+      sharePercentage: denom > 0 ? Math.round((Number(entry.amount || 0) / denom) * 10000) / 100 : 0
+    };
+  }
+
+  return {
+    changed,
+    participants: nextParticipants,
+    participantsCount,
+    totalCollected,
+    callTotal,
+    putTotal,
+    callParticipantsCount,
+    putParticipantsCount,
+    realCallCount,
+    realPutCount,
+    hasPlatform
+  };
+}
+
+async function reconcilePoolPlatformCounterparty(poolId: string): Promise<void> {
+  if (!poolId || poolReconcileInFlight.has(poolId)) return;
+  poolReconcileInFlight.add(poolId);
+  try {
+    const poolRef = doc(db, "trade_pools", poolId);
+    const cfgRef = doc(db, "app_settings", "pool_commission_config");
+
+    await runTransaction(db, async (transaction) => {
+      const poolSnap = await transaction.get(poolRef);
+      if (!poolSnap.exists()) return;
+      const pool: any = poolSnap.data();
+      if (!pool.isCallPutPool || pool.status !== "WAITING") return;
+
+      const cfgSnap = await transaction.get(cfgRef);
+      const cfgData: any = cfgSnap.exists() ? cfgSnap.data() : {};
+      const platformEnabled = cfgData?.platformCounterpartyEnabled === true;
+      const platformName =
+        typeof cfgData?.platformCounterpartyName === "string" && cfgData.platformCounterpartyName.trim()
+          ? cfgData.platformCounterpartyName.trim().slice(0, 40)
+          : "Platform Auto-Match";
+      const platformBadge =
+        typeof cfgData?.platformCounterpartyBadge === "string"
+          ? cfgData.platformCounterpartyBadge.trim().slice(0, 20)
+          : "Platform";
+
+      const res = stripPlatformIfBothRealSides(pool.participants);
+
+      // Case 1: Real users exist on BOTH CALL & PUT -> remove temporary platform trade immediately
+      if (res.changed) {
+        transaction.update(poolRef, {
+          participants: res.participants,
+          participantsCount: res.participantsCount,
+          totalCollected: res.totalCollected,
+          callTotal: res.callTotal,
+          putTotal: res.putTotal,
+          callParticipantsCount: res.callParticipantsCount,
+          putParticipantsCount: res.putParticipantsCount
+        });
+        console.log(`[Platform Auto-Match] Removed temporary platform trade from pool ${poolId} (real users on both CALL & PUT).`);
+        return;
+      }
+
+      // Case 2: Only ONE side has real user(s), no platform trade yet, AND Admin has Platform Auto-Match ON -> insert opposite platform trade
+      if (
+        platformEnabled &&
+        !res.hasPlatform &&
+        ((res.realCallCount > 0 && res.realPutCount === 0) ||
+          (res.realPutCount > 0 && res.realCallCount === 0))
+      ) {
+        const oppositeSide = res.realCallCount > 0 ? "PUT" : "CALL";
+        const fixedEntry = Math.max(1, Number(pool.fixedEntryAmount ?? pool.minContribution ?? 50));
+        const withPlatform: Record<string, any> = {
+          ...res.participants,
+          [PLATFORM_COUNTERPARTY_UID]: {
+            userId: PLATFORM_COUNTERPARTY_UID,
+            email: "platform@liquidity.system",
+            userName: platformName,
+            amount: fixedEntry,
+            sharePercentage: 100,
+            joinedAt: new Date().toISOString(),
+            side: oppositeSide,
+            isPlatformCounterparty: true,
+            platformBadgeLabel: platformBadge
+          }
+        };
+        const recomputed = stripPlatformIfBothRealSides(withPlatform);
+        transaction.update(poolRef, {
+          participants: recomputed.participants,
+          participantsCount: recomputed.participantsCount,
+          totalCollected: recomputed.totalCollected,
+          callTotal: recomputed.callTotal,
+          putTotal: recomputed.putTotal,
+          callParticipantsCount: recomputed.callParticipantsCount,
+          putParticipantsCount: recomputed.putParticipantsCount
+        });
+        console.log(`[Platform Auto-Match] Inserted ${oppositeSide} ₹${fixedEntry} platform trade into pool ${poolId}.`);
+      }
+    });
+  } catch (err: any) {
+    console.warn(`[Platform Auto-Match Reconcile] Pool ${poolId}:`, err?.message || err);
+  } finally {
+    poolReconcileInFlight.delete(poolId);
+  }
+}
+
 function startRealtimeServerPoolWatcher() {
   try {
     const poolsQuery = query(
@@ -2207,6 +2401,18 @@ function startRealtimeServerPoolWatcher() {
 
           if (pool.status === "WAITING" && pool.expiresAt) {
             waitingIds.add(poolId);
+            // Server-authoritative reconciliation for Platform Auto-Match (works even if a client has a cached tab)
+            if (pool.isCallPutPool && pool.participants) {
+              const check = stripPlatformIfBothRealSides(pool.participants);
+              const needsRemoval = check.changed;
+              const needsInsertCheck =
+                !check.hasPlatform &&
+                ((check.realCallCount > 0 && check.realPutCount === 0) ||
+                  (check.realPutCount > 0 && check.realCallCount === 0));
+              if (needsRemoval || needsInsertCheck) {
+                reconcilePoolPlatformCounterparty(poolId).catch(() => {});
+              }
+            }
             const expMs = new Date(pool.expiresAt).getTime();
             if (isFinite(expMs) && now >= expMs) {
               startTradePoolAuthoritative(poolId).catch(() => {});
@@ -2690,6 +2896,12 @@ async function autoProcessTradePoolsServer() {
       const pool: any = docSnap.data();
 
       if (pool.status === "WAITING" && pool.expiresAt) {
+        if (pool.isCallPutPool && pool.participants) {
+          const check = stripPlatformIfBothRealSides(pool.participants);
+          if (check.changed) {
+            tasks.push(reconcilePoolPlatformCounterparty(poolId));
+          }
+        }
         const expMs = new Date(pool.expiresAt).getTime();
         if (isFinite(expMs) && now >= expMs && !poolStartPromises.has(poolId)) {
           tasks.push(startTradePoolAuthoritative(poolId));

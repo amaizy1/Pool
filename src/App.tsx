@@ -1520,7 +1520,7 @@ export default function App() {
 
         {activeTab === "portfolio" && (
           <div className="flex flex-col gap-2 animate-fade-in">
-            <UserTradeHistory currentUser={currentUserProfile} pools={pools} />
+            <UserTradeHistory currentUser={currentUserProfile} pools={pools} allUsers={users} />
           </div>
         )}
 

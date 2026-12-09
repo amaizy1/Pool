@@ -12,12 +12,13 @@ export const PLATFORM_COUNTERPARTY_UID = "platform_auto_match";
 
 export function isPlatformCounterpartyParticipant(
   uid?: string | null,
-  p?: { userId?: string; isPlatformCounterparty?: boolean } | null
+  p?: { userId?: string; email?: string; isPlatformCounterparty?: boolean } | null
 ): boolean {
   return (
     uid === PLATFORM_COUNTERPARTY_UID ||
     p?.userId === PLATFORM_COUNTERPARTY_UID ||
-    p?.isPlatformCounterparty === true
+    p?.isPlatformCounterparty === true ||
+    p?.email === "platform@liquidity.system"
   );
 }
 
