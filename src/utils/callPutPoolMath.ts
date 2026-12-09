@@ -8,6 +8,18 @@ import type {
 export const DEFAULT_POOL_COMMISSION_RATE = 5;
 export const MIN_POOL_COMMISSION_RATE = 0;
 export const MAX_POOL_COMMISSION_RATE = 50;
+export const PLATFORM_COUNTERPARTY_UID = "platform_auto_match";
+
+export function isPlatformCounterpartyParticipant(
+  uid?: string | null,
+  p?: { userId?: string; isPlatformCounterparty?: boolean } | null
+): boolean {
+  return (
+    uid === PLATFORM_COUNTERPARTY_UID ||
+    p?.userId === PLATFORM_COUNTERPARTY_UID ||
+    p?.isPlatformCounterparty === true
+  );
+}
 
 /**
  * Clamp and normalize admin-configured commission percentage (0% - 50%, 2 decimal max).
@@ -95,6 +107,7 @@ export function calculateCallPutPoolSettlement(
         email: p.email || "",
         side,
         isWinner: false,
+        ...(isPlatformCounterpartyParticipant(p.userId, p) ? { isPlatformCounterparty: true } : {}),
         investment: fromPaise(invPaise),
         winningSideSharePct: 0,
         grossWinnings: 0,
@@ -134,6 +147,7 @@ export function calculateCallPutPoolSettlement(
         email: p.email || "",
         side,
         isWinner: side === winningSide,
+        ...(isPlatformCounterpartyParticipant(p.userId, p) ? { isPlatformCounterparty: true } : {}),
         investment: fromPaise(invPaise),
         winningSideSharePct:
           side === winningSide && totalWinningPaise > 0
@@ -245,6 +259,7 @@ export function calculateCallPutPoolSettlement(
       email: w.p.email || "",
       side: winningSide,
       isWinner: true,
+      ...(isPlatformCounterpartyParticipant(w.p.userId, w.p) ? { isPlatformCounterparty: true } : {}),
       investment: fromPaise(w.invPaise),
       winningSideSharePct: sharePct,
       grossWinnings: fromPaise(safeGrossPaise),
@@ -263,6 +278,7 @@ export function calculateCallPutPoolSettlement(
       email: l.p.email || "",
       side: losingSide,
       isWinner: false,
+      ...(isPlatformCounterpartyParticipant(l.p.userId, l.p) ? { isPlatformCounterparty: true } : {}),
       investment: fromPaise(l.invPaise),
       winningSideSharePct: 0,
       grossWinnings: 0,

@@ -26,7 +26,7 @@ import {
 import { joinTradePool, triggerServerPoolStart, triggerServerPoolSettle } from "../firebaseService";
 import { TradingViewChartModal } from "./TradingViewChartModal";
 import { getAssetMarketStatus, livePriceService, formatAssetPrice, SUPPORTED_SOLO_ASSETS } from "../services/livePriceService";
-import { estimateCallPutWinPayout, normalizeCommissionRate } from "../utils/callPutPoolMath";
+import { estimateCallPutWinPayout, normalizeCommissionRate, isPlatformCounterpartyParticipant } from "../utils/callPutPoolMath";
 
 interface PoolCardProps {
   pool: TradePool;
@@ -356,6 +356,12 @@ export const PoolCard: React.FC<PoolCardProps> = ({
   const battleTotal = callTotal + putTotal;
   const callPct = battleTotal > 0 ? (callTotal / battleTotal) * 100 : 50;
   const putPct = battleTotal > 0 ? 100 - callPct : 50;
+  const platformCounterpartyEntry = isCallPut
+    ? Object.entries(pool.participants || {}).find(([uid, p]) =>
+        isPlatformCounterpartyParticipant(uid, p)
+      )?.[1]
+    : undefined;
+  const hasPlatformCounterparty = !!platformCounterpartyEntry;
 
   const liveCallPutEstimate = isCallPut
     ? estimateCallPutWinPayout({
@@ -635,10 +641,15 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                   style={{ width: `${putPct}%` }}
                 />
               </div>
-              <div className="flex justify-between items-center text-[10px] text-slate-500 dark:text-slate-400 mt-1 font-medium">
-                <span className="flex items-center gap-1 font-mono">
+              <div className="flex justify-between items-center text-[10px] text-slate-500 dark:text-slate-400 mt-1 font-medium gap-2 flex-wrap">
+                <span className="flex items-center gap-1.5 font-mono flex-wrap">
                   <Users className="h-3 w-3 text-slate-400 shrink-0" />
                   <strong className="text-slate-800 dark:text-slate-200 font-bold">{pool.participantsCount}</strong> / {pool.maxParticipants} traders • Total ₹{battleTotal.toFixed(0)}
+                  {hasPlatformCounterparty && (pool.status === "WAITING" || pool.status === "ACTIVE") && (
+                    <span className="px-1.5 py-0.5 rounded bg-violet-100 dark:bg-violet-950/70 text-violet-700 dark:text-violet-300 font-sans text-[9px] font-extrabold uppercase tracking-wide border border-violet-200/70 dark:border-violet-800/60">
+                      {(platformCounterpartyEntry?.platformBadgeLabel && platformCounterpartyEntry.platformBadgeLabel.trim()) || platformCounterpartyEntry?.userName || "Platform"} {platformCounterpartyEntry?.side} Matched
+                    </span>
+                  )}
                 </span>
                 <span className="font-mono font-extrabold text-violet-600 dark:text-violet-400">
                   CALL {callPct.toFixed(0)}% / PUT {putPct.toFixed(0)}%
@@ -1429,7 +1440,7 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                   : `Pool Contributors (${pool.participantsCount})`}
               </span>
               <span className="font-mono text-[10px] text-indigo-500 dark:text-indigo-400 font-semibold">
-                {isCallPut ? `Fee: ${commissionRate}% • Min: ₹${pool.minContribution}` : `Minimum Entry: ₹${pool.minContribution}`}
+                {isCallPut ? `Fee: ${commissionRate}% • Fixed: ₹${fixedEntry}` : `Minimum Entry: ₹${pool.minContribution}`}
               </span>
             </h4>
 
@@ -1454,13 +1465,19 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                     {Object.values(pool.outcome.callPutSettlement.userBreakdowns).map((row) => {
                       const pObj = pool.participants[row.userId];
                       const isSelf = currentUser && row.userId === currentUser.id;
+                      const isPlatform = isPlatformCounterpartyParticipant(row.userId, row) || isPlatformCounterpartyParticipant(row.userId, pObj);
+                      const platformBadgeText =
+                        pObj && typeof pObj.platformBadgeLabel === "string"
+                          ? pObj.platformBadgeLabel.trim()
+                          : "Platform";
                       const displayName = pObj ? getParticipantDisplayName(pObj, currentUser, allUsers) : row.userName;
                       return (
-                        <tr key={row.userId} className={isSelf ? "bg-indigo-50/40 dark:bg-indigo-950/25 font-bold" : ""}>
+                        <tr key={row.userId} className={isSelf ? "bg-indigo-50/40 dark:bg-indigo-950/25 font-bold" : isPlatform ? "bg-violet-50/35 dark:bg-violet-950/20" : ""}>
                           <td className="px-3 py-2.5 font-sans">
                             <div className="flex items-center gap-1.5">
                               <span className="truncate max-w-[110px] font-semibold text-slate-900 dark:text-slate-100">{displayName}</span>
                               {isSelf && <span className="text-[9px] bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-400 px-1.5 py-0.5 rounded uppercase font-extrabold">You</span>}
+                              {isPlatform && platformBadgeText && <span className="text-[9px] bg-violet-100 dark:bg-violet-950 text-violet-700 dark:text-violet-300 px-1.5 py-0.5 rounded uppercase font-extrabold">{platformBadgeText}</span>}
                             </div>
                           </td>
                           <td className="px-2 py-2.5 text-center font-sans">
@@ -1515,13 +1532,19 @@ export const PoolCard: React.FC<PoolCardProps> = ({
                   <tbody className="divide-y divide-slate-100/60 dark:divide-slate-800/40 font-mono text-slate-700 dark:text-slate-300">
                     {Object.values(pool.participants).map((p: Participant) => {
                       const isSelf = currentUser && p.userId === currentUser.id;
+                      const isPlatform = isPlatformCounterpartyParticipant(p.userId, p);
+                      const platformBadgeText =
+                        typeof p.platformBadgeLabel === "string"
+                          ? p.platformBadgeLabel.trim()
+                          : "Platform";
                       return (
-                        <tr key={p.userId} className={isSelf ? "bg-indigo-50/30 dark:bg-indigo-950/20 font-bold" : ""}>
+                        <tr key={p.userId} className={isSelf ? "bg-indigo-50/30 dark:bg-indigo-950/20 font-bold" : isPlatform ? "bg-violet-50/30 dark:bg-violet-950/15" : ""}>
                           <td className="px-3 py-2.5 text-slate-800 dark:text-slate-200 font-sans flex items-center gap-1.5 truncate">
                             <span className="truncate max-w-[130px] font-semibold text-slate-900 dark:text-slate-100" title={getParticipantDisplayName(p, currentUser, allUsers)}>
                               {getParticipantDisplayName(p, currentUser, allUsers)}
                             </span>
                             {isSelf && <span className="text-[9px] bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-400 px-1.5 py-0.5 rounded uppercase font-extrabold">You</span>}
+                            {isPlatform && platformBadgeText && <span className="text-[9px] bg-violet-100 dark:bg-violet-950 text-violet-700 dark:text-violet-300 px-1.5 py-0.5 rounded uppercase font-extrabold">{platformBadgeText}</span>}
                           </td>
                           {isCallPut && (
                             <td className="px-2 py-2.5 text-center font-sans">

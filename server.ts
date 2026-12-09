@@ -23,7 +23,8 @@ import {
 import {
   calculateCallPutPoolSettlement,
   DEFAULT_POOL_COMMISSION_RATE,
-  normalizeCommissionRate
+  normalizeCommissionRate,
+  isPlatformCounterpartyParticipant
 } from "./src/utils/callPutPoolMath.ts";
 
 // Read Firebase Config
@@ -1573,9 +1574,10 @@ async function refundExpiredPoolAtomic(
     const participantsMap = pool.participants || {};
     const participantIds = Object.keys(participantsMap);
 
-    // Step 1: Read all user docs first
+    // Step 1: Read all real user docs first (skip virtual platform counterparty)
     const userDocs: Record<string, { ref: any; data: any }> = {};
     for (const uid of participantIds) {
+      if (isPlatformCounterpartyParticipant(uid, participantsMap[uid])) continue;
       const uRef = doc(db, "users", uid);
       const uSnap = await transaction.get(uRef);
       if (uSnap.exists()) {
@@ -1588,6 +1590,7 @@ async function refundExpiredPoolAtomic(
     // Step 2: Release locked funds and refund principal
     for (const uid of participantIds) {
       const p = participantsMap[uid];
+      if (isPlatformCounterpartyParticipant(uid, p)) continue;
       const uEntry = userDocs[uid];
       const stake = Number(p?.amount || 0);
       if (!uEntry || stake <= 0 || pool.isFreePool) continue;
@@ -1695,8 +1698,11 @@ async function startTradePoolAuthoritative(poolId: string): Promise<PoolStartRes
       const participantsList: any[] = Object.values(prePool.participants || {}).filter(
         (p: any) => p && p.userId
       );
+      const realParticipantsList = participantsList.filter(
+        (p: any) => !isPlatformCounterpartyParticipant(p.userId, p)
+      );
 
-      if (participantsList.length === 0) {
+      if (realParticipantsList.length === 0) {
         await refundExpiredPoolAtomic(poolId, "No Participants Joined");
         return { ok: true, action: "REFUNDED_EMPTY", httpStatus: 200 };
       }
@@ -1923,6 +1929,7 @@ async function settleTradePoolAuthoritative(poolId: string): Promise<PoolSettleR
         const participantIds = Object.keys(participantsMap);
         const userDocs: Record<string, { ref: any; data: any }> = {};
         for (const uid of participantIds) {
+          if (isPlatformCounterpartyParticipant(uid, participantsMap[uid])) continue;
           const uRef = doc(db, "users", uid);
           const uSnap = await transaction.get(uRef);
           if (uSnap.exists()) {
@@ -1963,6 +1970,7 @@ async function settleTradePoolAuthoritative(poolId: string): Promise<PoolSettleR
             const row = summary.userBreakdowns[uid];
             payouts[uid] = row.finalPayout;
 
+            if (isPlatformCounterpartyParticipant(uid, row)) continue;
             const uEntry = userDocs[uid];
             if (!uEntry) continue;
             const u = uEntry.data;

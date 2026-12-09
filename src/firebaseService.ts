@@ -19,7 +19,9 @@ import bcrypt from "bcryptjs";
 import {
   calculateCallPutPoolSettlement,
   DEFAULT_POOL_COMMISSION_RATE,
-  normalizeCommissionRate
+  normalizeCommissionRate,
+  PLATFORM_COUNTERPARTY_UID,
+  isPlatformCounterpartyParticipant
 } from "./utils/callPutPoolMath";
 import { 
   UserProfile, 
@@ -152,6 +154,19 @@ export async function initializeDatabase() {
   }
 }
 
+const DEFAULT_PLATFORM_COUNTERPARTY_NAME = "Platform Auto-Match";
+const DEFAULT_PLATFORM_COUNTERPARTY_BADGE = "Platform";
+
+function sanitizePlatformCounterpartyName(raw?: string | null): string {
+  const trimmed = typeof raw === "string" ? raw.trim().slice(0, 40) : "";
+  return trimmed || DEFAULT_PLATFORM_COUNTERPARTY_NAME;
+}
+
+function sanitizePlatformCounterpartyBadge(raw?: string | null): string {
+  if (typeof raw !== "string") return DEFAULT_PLATFORM_COUNTERPARTY_BADGE;
+  return raw.trim().slice(0, 20);
+}
+
 /**
  * Pool Platform Commission Config (Admin-controlled, default 5%)
  */
@@ -162,6 +177,12 @@ export async function getPoolCommissionConfig(): Promise<PoolCommissionConfig> {
       const data = snap.data() as Partial<PoolCommissionConfig>;
       return {
         defaultCommissionRate: normalizeCommissionRate(data.defaultCommissionRate),
+        platformCounterpartyEnabled: data.platformCounterpartyEnabled === true,
+        platformCounterpartyName: sanitizePlatformCounterpartyName(data.platformCounterpartyName),
+        platformCounterpartyBadge:
+          typeof data.platformCounterpartyBadge === "string"
+            ? sanitizePlatformCounterpartyBadge(data.platformCounterpartyBadge)
+            : DEFAULT_PLATFORM_COUNTERPARTY_BADGE,
         updatedAt: data.updatedAt,
         updatedBy: data.updatedBy
       };
@@ -169,13 +190,24 @@ export async function getPoolCommissionConfig(): Promise<PoolCommissionConfig> {
   } catch (err) {
     console.warn("Notice reading pool_commission_config:", err);
   }
-  return { defaultCommissionRate: DEFAULT_POOL_COMMISSION_RATE };
+  return {
+    defaultCommissionRate: DEFAULT_POOL_COMMISSION_RATE,
+    platformCounterpartyEnabled: false,
+    platformCounterpartyName: DEFAULT_PLATFORM_COUNTERPARTY_NAME,
+    platformCounterpartyBadge: DEFAULT_PLATFORM_COUNTERPARTY_BADGE
+  };
 }
 
 export function subscribePoolCommissionConfig(
   callback: (config: PoolCommissionConfig) => void
 ): () => void {
   const ref = doc(db, "app_settings", "pool_commission_config");
+  const fallback: PoolCommissionConfig = {
+    defaultCommissionRate: DEFAULT_POOL_COMMISSION_RATE,
+    platformCounterpartyEnabled: false,
+    platformCounterpartyName: DEFAULT_PLATFORM_COUNTERPARTY_NAME,
+    platformCounterpartyBadge: DEFAULT_PLATFORM_COUNTERPARTY_BADGE
+  };
   return onSnapshot(
     ref,
     (snap) => {
@@ -183,15 +215,21 @@ export function subscribePoolCommissionConfig(
         const data = snap.data() as Partial<PoolCommissionConfig>;
         callback({
           defaultCommissionRate: normalizeCommissionRate(data.defaultCommissionRate),
+          platformCounterpartyEnabled: data.platformCounterpartyEnabled === true,
+          platformCounterpartyName: sanitizePlatformCounterpartyName(data.platformCounterpartyName),
+          platformCounterpartyBadge:
+            typeof data.platformCounterpartyBadge === "string"
+              ? sanitizePlatformCounterpartyBadge(data.platformCounterpartyBadge)
+              : DEFAULT_PLATFORM_COUNTERPARTY_BADGE,
           updatedAt: data.updatedAt,
           updatedBy: data.updatedBy
         });
       } else {
-        callback({ defaultCommissionRate: DEFAULT_POOL_COMMISSION_RATE });
+        callback(fallback);
       }
     },
     () => {
-      callback({ defaultCommissionRate: DEFAULT_POOL_COMMISSION_RATE });
+      callback(fallback);
     }
   );
 }
@@ -201,8 +239,53 @@ export async function savePoolCommissionConfig(
   updatedBy?: string
 ): Promise<PoolCommissionConfig> {
   const safeRate = normalizeCommissionRate(defaultCommissionRate);
+  const existing = await getPoolCommissionConfig();
   const payload: PoolCommissionConfig = {
     defaultCommissionRate: safeRate,
+    platformCounterpartyEnabled: existing.platformCounterpartyEnabled === true,
+    platformCounterpartyName: sanitizePlatformCounterpartyName(existing.platformCounterpartyName),
+    platformCounterpartyBadge:
+      typeof existing.platformCounterpartyBadge === "string"
+        ? sanitizePlatformCounterpartyBadge(existing.platformCounterpartyBadge)
+        : DEFAULT_PLATFORM_COUNTERPARTY_BADGE,
+    updatedAt: new Date().toISOString(),
+    updatedBy: updatedBy || "Admin"
+  };
+  await setDoc(doc(db, "app_settings", "pool_commission_config"), payload, { merge: true });
+  return payload;
+}
+
+export async function savePlatformCounterpartySetting(
+  enabled: boolean,
+  updatedBy?: string
+): Promise<PoolCommissionConfig> {
+  const existing = await getPoolCommissionConfig();
+  const payload: PoolCommissionConfig = {
+    defaultCommissionRate: normalizeCommissionRate(existing.defaultCommissionRate),
+    platformCounterpartyEnabled: !!enabled,
+    platformCounterpartyName: sanitizePlatformCounterpartyName(existing.platformCounterpartyName),
+    platformCounterpartyBadge:
+      typeof existing.platformCounterpartyBadge === "string"
+        ? sanitizePlatformCounterpartyBadge(existing.platformCounterpartyBadge)
+        : DEFAULT_PLATFORM_COUNTERPARTY_BADGE,
+    updatedAt: new Date().toISOString(),
+    updatedBy: updatedBy || "Admin"
+  };
+  await setDoc(doc(db, "app_settings", "pool_commission_config"), payload, { merge: true });
+  return payload;
+}
+
+export async function savePlatformCounterpartyProfile(
+  name: string,
+  badge: string,
+  updatedBy?: string
+): Promise<PoolCommissionConfig> {
+  const existing = await getPoolCommissionConfig();
+  const payload: PoolCommissionConfig = {
+    defaultCommissionRate: normalizeCommissionRate(existing.defaultCommissionRate),
+    platformCounterpartyEnabled: existing.platformCounterpartyEnabled === true,
+    platformCounterpartyName: sanitizePlatformCounterpartyName(name),
+    platformCounterpartyBadge: sanitizePlatformCounterpartyBadge(badge),
     updatedAt: new Date().toISOString(),
     updatedBy: updatedBy || "Admin"
   };
@@ -599,12 +682,16 @@ export async function joinTradePool(
   if (typeof navigator !== "undefined" && !navigator.onLine) {
     throw new Error("⚠️ Internet Disconnected: Cannot join trade pool while offline. Please check your internet connection.");
   }
+  if (!userId || userId === PLATFORM_COUNTERPARTY_UID) {
+    throw new Error("Invalid participant account.");
+  }
   const poolRef = doc(db, "trade_pools", poolId);
   const userRef = doc(db, "users", userId);
+  const poolConfigRef = doc(db, "app_settings", "pool_commission_config");
   const walletTxId = "tx_invest_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
 
   await runTransaction(db, async (transaction) => {
-    // 1. Fetch Pool & User
+    // 1. Fetch Pool, User & Platform Counterparty Config (ALL reads before writes)
     const poolSnap = await transaction.get(poolRef);
     if (!poolSnap.exists()) {
       throw new Error("Trade pool not found");
@@ -616,6 +703,22 @@ export async function joinTradePool(
       throw new Error("User profile not found");
     }
     const user = userSnap.data() as UserProfile;
+
+    let platformCounterpartyEnabled = false;
+    let platformCounterpartyName = DEFAULT_PLATFORM_COUNTERPARTY_NAME;
+    let platformCounterpartyBadge = DEFAULT_PLATFORM_COUNTERPARTY_BADGE;
+    if (pool.isCallPutPool) {
+      const cfgSnap = await transaction.get(poolConfigRef);
+      if (cfgSnap.exists()) {
+        const cfgData = cfgSnap.data() as Partial<PoolCommissionConfig>;
+        platformCounterpartyEnabled = cfgData?.platformCounterpartyEnabled === true;
+        platformCounterpartyName = sanitizePlatformCounterpartyName(cfgData?.platformCounterpartyName);
+        platformCounterpartyBadge =
+          typeof cfgData?.platformCounterpartyBadge === "string"
+            ? sanitizePlatformCounterpartyBadge(cfgData.platformCounterpartyBadge)
+            : DEFAULT_PLATFORM_COUNTERPARTY_BADGE;
+      }
+    }
 
     if (!isUserMobileVerified(user)) {
       throw new Error("Mobile Verification Required! Trading is locked until your mobile number is verified. Please enter your 6-digit PIN in Profile Settings.");
@@ -654,8 +757,11 @@ export async function joinTradePool(
       chosenSide = requestedSide;
     }
 
-    // 4. Max participants boundary (only enforced for new participants)
-    if (!existingParticipant && pool.participantsCount >= pool.maxParticipants) {
+    // 4. Max participants boundary (count only real users so temporary platform counterparty never blocks a real join)
+    const realParticipantsBeforeCount = Object.entries(pool.participants || {}).filter(
+      ([uid, entry]) => !isPlatformCounterpartyParticipant(uid, entry)
+    ).length;
+    if (!existingParticipant && realParticipantsBeforeCount >= pool.maxParticipants) {
       throw new Error(`Maximum participant limit (${pool.maxParticipants}) reached.`);
     }
 
@@ -705,7 +811,7 @@ export async function joinTradePool(
     const previousAmount = existingParticipant ? existingParticipant.amount : 0;
     const newUserTotalAmount = Math.round((previousAmount + actualAmount) * 100) / 100;
 
-    const nextCollected = pool.isFreePool ? 0 : Math.round((pool.totalCollected + actualAmount) * 100) / 100;
+    let nextCollected = pool.isFreePool ? 0 : Math.round((pool.totalCollected + actualAmount) * 100) / 100;
     const shareBase = pool.isCallPutPool ? Math.max(1, nextCollected) : (pool.targetAmount || 1);
     const sharePercentage = pool.isFreePool ? 0 : (newUserTotalAmount / shareBase) * 100;
 
@@ -721,13 +827,59 @@ export async function joinTradePool(
 
     const nextParticipants: Record<string, Participant> = { ...pool.participants, [userId]: participant };
 
-    // Keep side totals and share percentages exact for CALL/PUT battle pools
+    // Keep side totals, platform auto-match counterparty, and share percentages exact for CALL/PUT pools
     let nextCallTotal = pool.callTotal || 0;
     let nextPutTotal = pool.putTotal || 0;
     let nextCallCount = pool.callParticipantsCount || 0;
     let nextPutCount = pool.putParticipantsCount || 0;
+    let nextParticipantsCount = existingParticipant
+      ? pool.participantsCount
+      : pool.participantsCount + 1;
+
+    let realCallCount = 0;
+    let realPutCount = 0;
+    let realCollected = 0;
 
     if (pool.isCallPutPool) {
+      Object.entries(nextParticipants).forEach(([uid, entry]) => {
+        if (isPlatformCounterpartyParticipant(uid, entry)) return;
+        const entrySide: TradeType = entry.side === "PUT" ? "PUT" : "CALL";
+        if (entrySide === "CALL") realCallCount += 1;
+        else realPutCount += 1;
+        realCollected += Number(entry.amount || 0);
+      });
+      realCollected = Math.round(realCollected * 100) / 100;
+
+      // Platform Auto-Match Counterparty Rules:
+      // 1) If real users exist on BOTH CALL and PUT -> automatically remove any temporary platform trade!
+      // 2) If only ONE side has real user(s) AND Admin turned ON platformCounterpartyEnabled -> place 1 fixed-entry platform trade on opposite side.
+      if (realCallCount > 0 && realPutCount > 0) {
+        Object.keys(nextParticipants).forEach((uid) => {
+          if (isPlatformCounterpartyParticipant(uid, nextParticipants[uid])) {
+            delete nextParticipants[uid];
+          }
+        });
+      } else if (platformCounterpartyEnabled && (realCallCount > 0 || realPutCount > 0)) {
+        const hasPlatformAlready = Object.keys(nextParticipants).some((uid) =>
+          isPlatformCounterpartyParticipant(uid, nextParticipants[uid])
+        );
+        if (!hasPlatformAlready) {
+          const oppositeSide: TradeType = realCallCount > 0 ? "PUT" : "CALL";
+          const fixedEntry = Math.max(1, Number(pool.fixedEntryAmount ?? pool.minContribution ?? actualAmount));
+          nextParticipants[PLATFORM_COUNTERPARTY_UID] = {
+            userId: PLATFORM_COUNTERPARTY_UID,
+            email: "platform@liquidity.system",
+            userName: platformCounterpartyName,
+            amount: fixedEntry,
+            sharePercentage: 100,
+            joinedAt: new Date().toISOString(),
+            side: oppositeSide,
+            isPlatformCounterparty: true,
+            platformBadgeLabel: platformCounterpartyBadge
+          };
+        }
+      }
+
       nextCallTotal = 0;
       nextPutTotal = 0;
       nextCallCount = 0;
@@ -745,6 +897,8 @@ export async function joinTradePool(
       });
       nextCallTotal = Math.round(nextCallTotal * 100) / 100;
       nextPutTotal = Math.round(nextPutTotal * 100) / 100;
+      nextCollected = Math.round((nextCallTotal + nextPutTotal) * 100) / 100;
+      nextParticipantsCount = Object.keys(nextParticipants).length;
 
       // Update each participant's sharePercentage within their own side (CALL or PUT)
       Object.keys(nextParticipants).forEach((uid) => {
@@ -758,20 +912,17 @@ export async function joinTradePool(
       });
     }
 
-    const nextParticipantsCount = existingParticipant
-      ? pool.participantsCount
-      : pool.participantsCount + 1;
-
     let nextStatus: TradeStatus = "WAITING";
     if (pool.isFreePool) {
       if (nextParticipantsCount >= pool.maxParticipants) {
         nextStatus = "ACTIVE";
       }
     } else if (pool.isCallPutPool) {
-      // CALL/PUT battle pool locks when target cap is hit (if target > 0) or max participants reached
+      // Only lock early when REAL users fill maxParticipants or target cap (so a real opposing user can always replace Platform Auto-Match before timer ends)
+      const realParticipantsCount = realCallCount + realPutCount;
       if (
-        (pool.targetAmount > 0 && nextCollected >= pool.targetAmount) ||
-        nextParticipantsCount >= pool.maxParticipants
+        (pool.targetAmount > 0 && realCollected >= pool.targetAmount) ||
+        realParticipantsCount >= pool.maxParticipants
       ) {
         nextStatus = "ACTIVE";
       }
@@ -872,11 +1023,11 @@ export async function refundTradePool(poolId: string, isCanceledByAdmin: boolean
 
     const participantIds = Object.keys(pool.participants || {});
 
-    // Step 1: Execute ALL reads first
+    // Step 1: Execute ALL reads first (skip virtual platform counterparty entries)
     const participantEntries = [];
     for (const userId of participantIds) {
       const p = pool.participants?.[userId];
-      if (!p) continue;
+      if (!p || isPlatformCounterpartyParticipant(userId, p)) continue;
       const userRef = doc(db, "users", userId);
       const userSnap = await transaction.get(userRef);
       participantEntries.push({ userId, p, userRef, userSnap });
@@ -1198,7 +1349,7 @@ export async function settleCallPutTradePool(
     const participantEntries = [];
     for (const uid of participantIds) {
       const p = pool.participants?.[uid];
-      if (!p) continue;
+      if (!p || isPlatformCounterpartyParticipant(uid, p)) continue;
       const userRef = doc(db, "users", uid);
       const userSnap = await transaction.get(userRef);
       participantEntries.push({ userId: uid, p, userRef, userSnap });
@@ -1222,9 +1373,12 @@ export async function settleCallPutTradePool(
     }
 
     const payouts: Record<string, number> = {};
+    Object.values(summary.userBreakdowns).forEach((b) => {
+      payouts[b.userId] = b.finalPayout;
+    });
     const settledIso = new Date().toISOString();
 
-    // Step 2: Execute ALL writes
+    // Step 2: Execute ALL writes (real user wallets only; platform counterparty has no user wallet doc)
     for (const { userId, p, userRef, userSnap } of participantEntries) {
       const breakdown = summary.userBreakdowns[userId];
       if (!breakdown) continue;

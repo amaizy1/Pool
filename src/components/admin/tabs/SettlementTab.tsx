@@ -28,6 +28,8 @@ import {
   updatePoolExpectedReturn,
   subscribePoolCommissionConfig,
   savePoolCommissionConfig,
+  savePlatformCounterpartySetting,
+  savePlatformCounterpartyProfile,
   settleCallPutTradePool,
   updatePoolCommissionRate,
   subscribeCallPutAutoLaunchConfig,
@@ -54,14 +56,21 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
   onTriggerNotification,
   adminEmail
 }) => {
-  // Global Admin Commission Config State
+  // Global Admin Commission & Platform Auto-Match Config State
   const [commissionConfig, setCommissionConfig] = useState<PoolCommissionConfig>({
-    defaultCommissionRate: DEFAULT_POOL_COMMISSION_RATE
+    defaultCommissionRate: DEFAULT_POOL_COMMISSION_RATE,
+    platformCounterpartyEnabled: false,
+    platformCounterpartyName: "Platform Auto-Match",
+    platformCounterpartyBadge: "Platform"
   });
   const [globalCommissionInput, setGlobalCommissionInput] = useState<string>(
     String(DEFAULT_POOL_COMMISSION_RATE)
   );
   const [isSavingGlobalComm, setIsSavingGlobalComm] = useState(false);
+  const [isTogglingPlatformCounterparty, setIsTogglingPlatformCounterparty] = useState(false);
+  const [platformNameInput, setPlatformNameInput] = useState<string>("Platform Auto-Match");
+  const [platformBadgeInput, setPlatformBadgeInput] = useState<string>("Platform");
+  const [isSavingPlatformProfile, setIsSavingPlatformProfile] = useState(false);
 
   // CALL/PUT Multi-Slot Auto-Launch Engine State (Server-Authoritative Back-to-Back Pools)
   const [autoLaunchConfig, setAutoLaunchConfig] = useState<CallPutAutoLaunchConfig>(
@@ -123,6 +132,10 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
       setCommissionConfig(cfg);
       setGlobalCommissionInput(String(cfg.defaultCommissionRate));
       setPoolCommissionRate(cfg.defaultCommissionRate);
+      setPlatformNameInput(cfg.platformCounterpartyName || "Platform Auto-Match");
+      setPlatformBadgeInput(
+        typeof cfg.platformCounterpartyBadge === "string" ? cfg.platformCounterpartyBadge : "Platform"
+      );
     });
     return () => unsub();
   }, []);
@@ -204,6 +217,49 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
       onTriggerNotification?.(err.message || "Failed to save commission setting", "error");
     } finally {
       setIsSavingGlobalComm(false);
+    }
+  };
+
+  const handleTogglePlatformCounterparty = async () => {
+    const nextEnabled = !commissionConfig.platformCounterpartyEnabled;
+    try {
+      setIsTogglingPlatformCounterparty(true);
+      const saved = await savePlatformCounterpartySetting(nextEnabled, adminEmail);
+      setCommissionConfig(saved);
+      onTriggerNotification?.(
+        nextEnabled
+          ? "Platform Auto-Match ON: 1st user join hone par opposite side me 1 Platform trade lagegi, aur real opposite user aate hi hat jayegi."
+          : "Platform Auto-Match OFF: Ab CALL/PUT pools sirf real users ke beech match honge.",
+        nextEnabled ? "success" : "info"
+      );
+    } catch (err: any) {
+      onTriggerNotification?.(err.message || "Failed to update Platform Auto-Match setting", "error");
+    } finally {
+      setIsTogglingPlatformCounterparty(false);
+    }
+  };
+
+  const handleSavePlatformProfile = async () => {
+    try {
+      setIsSavingPlatformProfile(true);
+      const saved = await savePlatformCounterpartyProfile(
+        platformNameInput,
+        platformBadgeInput,
+        adminEmail
+      );
+      setCommissionConfig(saved);
+      setPlatformNameInput(saved.platformCounterpartyName || "Platform Auto-Match");
+      setPlatformBadgeInput(
+        typeof saved.platformCounterpartyBadge === "string" ? saved.platformCounterpartyBadge : "Platform"
+      );
+      onTriggerNotification?.(
+        `Platform Auto-Match identity updated: "${saved.platformCounterpartyName}"${saved.platformCounterpartyBadge ? ` [${saved.platformCounterpartyBadge}]` : " (No Badge)"}.`,
+        "success"
+      );
+    } catch (err: any) {
+      onTriggerNotification?.(err.message || "Failed to update Platform Auto-Match name", "error");
+    } finally {
+      setIsSavingPlatformProfile(false);
     }
   };
 
@@ -693,6 +749,114 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
               <Save className="h-3.5 w-3.5" />
               {isSavingGlobalComm ? "Saving..." : "Save Default"}
             </button>
+          </div>
+        </div>
+
+        {/* Platform Auto-Match Counterparty Toggle & Identity (Admin Controlled) */}
+        <div
+          className={`mt-4 pt-4 border-t border-slate-200/80 dark:border-slate-800 flex flex-col gap-3 rounded-2xl p-3.5 border transition-colors ${
+            commissionConfig.platformCounterpartyEnabled
+              ? "bg-emerald-50/70 dark:bg-emerald-950/25 border-emerald-200 dark:border-emerald-800/70"
+              : "bg-slate-50/80 dark:bg-slate-800/40 border-slate-200/80 dark:border-slate-700/70"
+          }`}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div
+                className={`p-2.5 rounded-xl shrink-0 ${
+                  commissionConfig.platformCounterpartyEnabled
+                    ? "bg-emerald-100 dark:bg-emerald-900/50 text-emerald-600 dark:text-emerald-400"
+                    : "bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
+                }`}
+              >
+                <Scale className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h4 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Platform Auto-Match (Opposite Trade)
+                  </h4>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider ${
+                      commissionConfig.platformCounterpartyEnabled
+                        ? "bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300"
+                        : "bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400"
+                    }`}
+                  >
+                    {commissionConfig.platformCounterpartyEnabled ? "ON • Active" : "OFF • Disabled"}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5 leading-relaxed">
+                  When ON, if the first user joins a CALL/PUT pool, the platform automatically places 1 Fixed-Entry trade on the opposite side. As soon as a real user joins the opposite side, the platform trade is automatically removed.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={isTogglingPlatformCounterparty}
+              onClick={handleTogglePlatformCounterparty}
+              className={`px-4 py-2.5 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-xs cursor-pointer transition-all disabled:opacity-50 shrink-0 ${
+                commissionConfig.platformCounterpartyEnabled
+                  ? "bg-rose-600 hover:bg-rose-500 active:bg-rose-700 text-white"
+                  : "bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white"
+              }`}
+            >
+              {commissionConfig.platformCounterpartyEnabled ? (
+                <>
+                  <Pause className="h-3.5 w-3.5" />
+                  {isTogglingPlatformCounterparty ? "Updating..." : "Turn OFF"}
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5" />
+                  {isTogglingPlatformCounterparty ? "Updating..." : "Turn ON"}
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Admin Editable Display Name & Badge Label for Platform Auto-Match */}
+          <div className="pt-3 border-t border-slate-200/70 dark:border-slate-700/60 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+            <div className="sm:col-span-5">
+              <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                Display Name (e.g. Platform Auto-Match)
+              </label>
+              <input
+                type="text"
+                maxLength={40}
+                value={platformNameInput}
+                onChange={(e) => setPlatformNameInput(e.target.value)}
+                placeholder="Platform Auto-Match"
+                className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-500"
+              />
+            </div>
+
+            <div className="sm:col-span-4">
+              <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                Badge Label (Empty = Hide)
+              </label>
+              <input
+                type="text"
+                maxLength={20}
+                value={platformBadgeInput}
+                onChange={(e) => setPlatformBadgeInput(e.target.value)}
+                placeholder="Platform (or leave blank)"
+                className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-500"
+              />
+            </div>
+
+            <div className="sm:col-span-3">
+              <button
+                type="button"
+                disabled={isSavingPlatformProfile}
+                onClick={handleSavePlatformProfile}
+                className="w-full px-3.5 py-2 bg-violet-600 hover:bg-violet-500 active:bg-violet-700 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-1.5 shadow-xs cursor-pointer transition-all disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {isSavingPlatformProfile ? "Saving..." : "Save Name"}
+              </button>
+            </div>
           </div>
         </div>
       </div>

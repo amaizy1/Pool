@@ -160,6 +160,8 @@ export type TradeType = "CALL" | "PUT";
 export type TradeStatus = "WAITING" | "ACTIVE" | "COMPLETED" | "REFUNDED";
 export type RiskLevel = "NO_RISK" | "LOW" | "MEDIUM" | "HIGH";
 
+export const PLATFORM_COUNTERPARTY_UID = "platform_auto_match";
+
 export interface Participant {
   userId: string;
   email: string;
@@ -168,6 +170,8 @@ export interface Participant {
   sharePercentage: number;
   joinedAt: string;
   side?: TradeType; // "CALL" | "PUT" for CALL/PUT winner-loser battle pools
+  isPlatformCounterparty?: boolean; // Temporary platform liquidity trade on opposite side when enabled by Admin
+  platformBadgeLabel?: string; // Custom admin-configurable badge label (empty string hides badge)
 }
 
 export interface CallPutUserSettlement {
@@ -176,6 +180,7 @@ export interface CallPutUserSettlement {
   email: string;
   side: TradeType;
   isWinner: boolean;
+  isPlatformCounterparty?: boolean;
   investment: number;
   winningSideSharePct: number; // % of winning pool investment (0 for losers)
   grossWinnings: number; // Proportional gross share of losing pool before commission
@@ -212,6 +217,9 @@ export interface CallPutSettlementSummary {
 
 export interface PoolCommissionConfig {
   defaultCommissionRate: number; // Default 5% (range 0 - 50%)
+  platformCounterpartyEnabled?: boolean; // When ON, platform places 1 opposite fixed-entry trade for first user and auto-removes it once a real opposite user joins
+  platformCounterpartyName?: string; // Admin-customizable display name (default "Platform Auto-Match")
+  platformCounterpartyBadge?: string; // Admin-customizable badge label (default "Platform", empty hides badge)
   updatedAt?: string;
   updatedBy?: string;
 }
@@ -382,6 +390,10 @@ export const getParticipantDisplayName = (
   currentUser?: UserProfile | null,
   allUsers?: UserProfile[]
 ): string => {
+  if (p.isPlatformCounterparty || p.userId === PLATFORM_COUNTERPARTY_UID) {
+    return p.userName && p.userName.trim() ? p.userName.trim() : "Platform Auto-Match";
+  }
+
   // 1. If this is the current logged-in user, use their profile name
   if (currentUser && p.userId === currentUser.id && currentUser.name && currentUser.name.trim()) {
     return currentUser.name.trim();
