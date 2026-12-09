@@ -482,21 +482,21 @@ export const PoolCard: React.FC<PoolCardProps> = ({
             ? "WINNING"
             : "LOSING";
           return (
-            <div className="mb-2.5 p-2.5 rounded-xl bg-slate-900 text-white border border-indigo-500/40 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+            <div className="mb-2.5 p-2.5 rounded-xl bg-indigo-50/70 dark:bg-slate-900 text-slate-900 dark:text-white border border-indigo-200 dark:border-indigo-500/40 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
               <div className="flex items-center gap-3 flex-wrap">
                 <div>
-                  <span className="text-[9px] text-slate-400 uppercase block font-sans font-bold">Entry Price</span>
-                  <strong className="text-amber-300">{formatAssetPrice(pool.entryPrice, symbolKey, priceDecimals)}</strong>
+                  <span className="text-[9px] text-slate-500 dark:text-slate-400 uppercase block font-sans font-bold">Entry Price</span>
+                  <strong className="text-amber-600 dark:text-amber-300">{formatAssetPrice(pool.entryPrice, symbolKey, priceDecimals)}</strong>
                 </div>
                 <div>
-                  <span className="text-[9px] text-slate-400 uppercase block font-sans font-bold">Live Price</span>
-                  <strong className={liveP > pool.entryPrice ? "text-emerald-400" : liveP < pool.entryPrice ? "text-rose-400" : "text-slate-200"}>
+                  <span className="text-[9px] text-slate-500 dark:text-slate-400 uppercase block font-sans font-bold">Live Price</span>
+                  <strong className={liveP > pool.entryPrice ? "text-emerald-600 dark:text-emerald-400" : liveP < pool.entryPrice ? "text-rose-600 dark:text-rose-400" : "text-slate-800 dark:text-slate-200"}>
                     {formatAssetPrice(liveP, symbolKey, priceDecimals)}
                   </strong>
                 </div>
                 <div>
-                  <span className="text-[9px] text-slate-400 uppercase block font-sans font-bold">Closes In</span>
-                  <strong className="text-indigo-300">
+                  <span className="text-[9px] text-slate-500 dark:text-slate-400 uppercase block font-sans font-bold">Closes In</span>
+                  <strong className="text-indigo-700 dark:text-indigo-300">
                     {tradeTimeLeft > 0 ? formatTime(tradeTimeLeft) : "Settling..."}
                   </strong>
                 </div>
@@ -504,10 +504,10 @@ export const PoolCard: React.FC<PoolCardProps> = ({
               <div className="flex items-center gap-1.5 font-sans">
                 <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
                   leadingSide === "CALL"
-                    ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                    ? "bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-500/40"
                     : leadingSide === "PUT"
-                    ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
-                    : "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                    ? "bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-500/40"
+                    : "bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/40"
                 }`}>
                   {leadingSide === "DRAW" ? "AT ENTRY (DRAW)" : `${leadingSide} LEADING`}
                 </span>
