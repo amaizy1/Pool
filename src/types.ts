@@ -303,6 +303,44 @@ export const DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG: CallPutAutoLaunchConfig = {
   roundCounter: 0
 };
 
+export interface FreePoolAutoLaunchConfig {
+  enabled: boolean; // Admin ON/OFF switch for automatic back-to-back Free Promo Pools
+  name: string;
+  freeRewardAmount: number; // Fixed cash prize per winner (₹)
+  tradeType: TradeType | "RANDOM"; // CALL, PUT, or RANDOM each round
+  assetPair: string;
+  tradingSymbol: string;
+  rotatePairs: boolean;
+  rotationPairs: Array<{ pair: string; symbol: string }>;
+  maxParticipants: number;
+  fundingDurationSeconds: number;
+  tradeDurationSeconds: PoolTradeDuration;
+  launchTrigger: CallPutAutoLaunchTrigger; // "ON_SETTLE" | "ON_LOCK"
+  delayBetweenPoolsSeconds: number;
+  roundCounter?: number;
+  lastLaunchedPoolId?: string;
+  lastLaunchedAt?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export const DEFAULT_FREE_POOL_AUTO_LAUNCH_CONFIG: FreePoolAutoLaunchConfig = {
+  enabled: false,
+  name: "Free Promo Pool",
+  freeRewardAmount: 10,
+  tradeType: "RANDOM",
+  assetPair: "BTC / USDT (Bitcoin)",
+  tradingSymbol: "BINANCE:BTCUSDT",
+  rotatePairs: false,
+  rotationPairs: DEFAULT_AUTO_LAUNCH_ROTATION_PAIRS,
+  maxParticipants: 50,
+  fundingDurationSeconds: 120,
+  tradeDurationSeconds: 60,
+  launchTrigger: "ON_SETTLE",
+  delayBetweenPoolsSeconds: 5,
+  roundCounter: 0
+};
+
 export interface TradeOutcome {
   profitOrLoss: number;
   isProfit: boolean;

@@ -12,7 +12,9 @@ import {
   DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG,
   DEFAULT_CALL_PUT_AUTO_LAUNCH_SLOT,
   DEFAULT_AUTO_LAUNCH_ROTATION_PAIRS,
-  CallPutAutoLaunchTrigger
+  CallPutAutoLaunchTrigger,
+  FreePoolAutoLaunchConfig,
+  DEFAULT_FREE_POOL_AUTO_LAUNCH_CONFIG
 } from "../../../types";
 import {
   Activity, PlusCircle, Check, Ban, DollarSign,
@@ -34,7 +36,10 @@ import {
   updatePoolCommissionRate,
   subscribeCallPutAutoLaunchConfig,
   saveCallPutAutoLaunchConfig,
-  triggerServerCallPutAutoLaunchSync
+  triggerServerCallPutAutoLaunchSync,
+  subscribeFreePoolAutoLaunchConfig,
+  saveFreePoolAutoLaunchConfig,
+  triggerServerFreePoolAutoLaunchSync
 } from "../../../firebaseService";
 import {
   calculateCallPutPoolSettlement,
@@ -86,6 +91,20 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
   const [showAutoSettings, setShowAutoSettings] = useState(true);
   // Raw string drafts for slot numeric inputs so users can fully clear digits on backspace before typing a new number
   const [slotNumDrafts, setSlotNumDrafts] = useState<Record<string, string>>({});
+
+  // Free Pool Auto-Launch Engine State (Admin ON/OFF Back-to-Back Free Promo Pools)
+  const [freeAutoConfig, setFreeAutoConfig] = useState<FreePoolAutoLaunchConfig>(
+    DEFAULT_FREE_POOL_AUTO_LAUNCH_CONFIG
+  );
+  const [freeAutoDraft, setFreeAutoDraft] = useState<FreePoolAutoLaunchConfig>(
+    DEFAULT_FREE_POOL_AUTO_LAUNCH_CONFIG
+  );
+  const [hasLoadedFreeAutoDraft, setHasLoadedFreeAutoDraft] = useState(false);
+  const [isSavingFreeAuto, setIsSavingFreeAuto] = useState(false);
+  const [isTogglingFreeAuto, setIsTogglingFreeAuto] = useState(false);
+  const [isTriggeringFreeAuto, setIsTriggeringFreeAuto] = useState(false);
+  const [showFreeAutoSettings, setShowFreeAutoSettings] = useState(false);
+  const [freeNumDrafts, setFreeNumDrafts] = useState<Record<string, string>>({});
 
   // Per-pool live commission override map (poolId -> string input)
   const [poolCommOverrides, setPoolCommOverrides] = useState<Record<string, string>>({});
@@ -177,6 +196,29 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
     });
     return () => unsub();
   }, [hasLoadedAutoDraft]);
+
+  // Subscribe to Free Pool Auto-Launch config in Firestore
+  useEffect(() => {
+    const unsub = subscribeFreePoolAutoLaunchConfig((cfg) => {
+      setFreeAutoConfig(cfg);
+      setFreeAutoDraft((prev) => {
+        if (!hasLoadedFreeAutoDraft) {
+          return cfg;
+        }
+        return {
+          ...prev,
+          enabled: cfg.enabled,
+          roundCounter: cfg.roundCounter,
+          lastLaunchedPoolId: cfg.lastLaunchedPoolId,
+          lastLaunchedAt: cfg.lastLaunchedAt,
+          updatedAt: cfg.updatedAt,
+          updatedBy: cfg.updatedBy
+        };
+      });
+      setHasLoadedFreeAutoDraft(true);
+    });
+    return () => unsub();
+  }, [hasLoadedFreeAutoDraft]);
 
   // Active & Waiting Pools
   const activePools = allPools.filter((p) => p.status === "WAITING" || p.status === "ACTIVE");
@@ -1314,6 +1356,439 @@ export const SettlementTab: React.FC<SettlementTabProps> = ({
               >
                 <Save className="h-3.5 w-3.5" />
                 {isSavingAutoLaunch ? "Saving..." : `Save All Auto-Launch Slots (${(autoDraft.slots || []).length})`}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      {/* 0C. FREE POOL AUTO-LAUNCH ENGINE (ADMIN ON/OFF) */}
+      <div className={`bg-white dark:bg-slate-900 border rounded-3xl p-5 sm:p-6 shadow-sm transition-colors ${
+        freeAutoConfig.enabled
+          ? "border-emerald-300 dark:border-emerald-800/80"
+          : "border-slate-200 dark:border-slate-800"
+      }`}>
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className={`p-3 rounded-2xl shrink-0 ${
+              freeAutoConfig.enabled
+                ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400"
+                : "bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
+            }`}>
+              <Gift className={`h-5 w-5 ${freeAutoConfig.enabled ? "animate-pulse" : ""}`} />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2 flex-wrap">
+                Free Pool Auto-Launch
+                <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-black inline-flex items-center gap-1.5 ${
+                  freeAutoConfig.enabled
+                    ? "bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300"
+                    : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400"
+                }`}>
+                  <span className={`h-2 w-2 rounded-full ${freeAutoConfig.enabled ? "bg-emerald-500 animate-pulse" : "bg-slate-400"}`} />
+                  {freeAutoConfig.enabled
+                    ? `ON • ₹${freeAutoConfig.freeRewardAmount} Prize • Round #${freeAutoConfig.roundCounter || 0}`
+                    : "AUTO-LAUNCH OFF"}
+                </span>
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Automatically launch sponsored Free (₹0 entry, NO RISK) pools back-to-back 24/7 on the server with customizable prize reward, pair, and expiry.
+              </p>
+              {freeAutoConfig.lastLaunchedAt && (
+                <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-1.5 flex-wrap">
+                  <Clock className="h-3 w-3 shrink-0" />
+                  <span>
+                    Last auto-launched: {new Date(freeAutoConfig.lastLaunchedAt).toLocaleTimeString()} ({freeAutoConfig.lastLaunchedPoolId})
+                  </span>
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap shrink-0">
+            <button
+              type="button"
+              disabled={isTogglingFreeAuto}
+              onClick={async () => {
+                const nextEnabled = !freeAutoConfig.enabled;
+                try {
+                  setIsTogglingFreeAuto(true);
+                  const saved = await saveFreePoolAutoLaunchConfig(
+                    { ...freeAutoDraft, enabled: nextEnabled },
+                    adminEmail
+                  );
+                  setFreeAutoConfig(saved);
+                  setFreeAutoDraft(saved);
+                  onTriggerNotification?.(
+                    nextEnabled
+                      ? `Free Pool Auto-Launch ENABLED (₹${saved.freeRewardAmount} prize per winner)!`
+                      : "Free Pool Auto-Launch PAUSED. Active free pool will still settle normally.",
+                    nextEnabled ? "success" : "info"
+                  );
+                } catch (err: any) {
+                  onTriggerNotification?.(err.message || "Failed to toggle Free Pool Auto-Launch", "error");
+                } finally {
+                  setIsTogglingFreeAuto(false);
+                }
+              }}
+              className={`px-4 py-2.5 text-xs font-extrabold rounded-xl flex items-center gap-1.5 shadow-sm cursor-pointer transition-all disabled:opacity-50 ${
+                freeAutoConfig.enabled
+                  ? "bg-rose-600 hover:bg-rose-500 text-white"
+                  : "bg-emerald-600 hover:bg-emerald-500 text-white"
+              }`}
+            >
+              {freeAutoConfig.enabled ? (
+                <>
+                  <Pause className="h-3.5 w-3.5" />
+                  {isTogglingFreeAuto ? "Updating..." : "Turn OFF"}
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5" />
+                  {isTogglingFreeAuto ? "Starting..." : "Turn ON Auto-Launch"}
+                </>
+              )}
+            </button>
+
+            {freeAutoConfig.enabled && (
+              <button
+                type="button"
+                disabled={isTriggeringFreeAuto}
+                onClick={async () => {
+                  try {
+                    setIsTriggeringFreeAuto(true);
+                    const saved = await saveFreePoolAutoLaunchConfig(
+                      { ...freeAutoDraft, enabled: freeAutoConfig.enabled },
+                      adminEmail
+                    );
+                    setFreeAutoConfig(saved);
+                    setFreeAutoDraft(saved);
+                    const res = await triggerServerFreePoolAutoLaunchSync(true);
+                    if (res.launched) {
+                      onTriggerNotification?.(`Free Pool spawned (${res.poolId})!`, "success");
+                    } else {
+                      onTriggerNotification?.(
+                        res.reason === "TOO_MANY_WAITING"
+                          ? "2 Free Pools are already waiting."
+                          : "Free Pool is already live or queued.",
+                        "info"
+                      );
+                    }
+                  } catch (err: any) {
+                    onTriggerNotification?.(err.message || "Failed to launch Free Pool", "error");
+                  } finally {
+                    setIsTriggeringFreeAuto(false);
+                  }
+                }}
+                className="px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 shadow-xs cursor-pointer transition-all disabled:opacity-50"
+              >
+                <PlusCircle className="h-3.5 w-3.5" />
+                {isTriggeringFreeAuto ? "Launching..." : "Launch Now"}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowFreeAutoSettings((v) => !v)}
+              className="px-3 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold rounded-xl flex items-center gap-1 cursor-pointer"
+            >
+              {showFreeAutoSettings ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+              Settings
+            </button>
+          </div>
+        </div>
+
+        {showFreeAutoSettings && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                setIsSavingFreeAuto(true);
+                const saved = await saveFreePoolAutoLaunchConfig(
+                  { ...freeAutoDraft, enabled: freeAutoConfig.enabled },
+                  adminEmail
+                );
+                setFreeAutoConfig(saved);
+                setFreeAutoDraft(saved);
+                onTriggerNotification?.(
+                  `Saved Free Pool Auto-Launch settings (₹${saved.freeRewardAmount} prize • ${saved.tradeDurationSeconds}s expiry).`,
+                  "success"
+                );
+              } catch (err: any) {
+                onTriggerNotification?.(err.message || "Failed to save Free Pool Auto-Launch settings", "error");
+              } finally {
+                setIsSavingFreeAuto(false);
+              }
+            }}
+            className="mt-5 pt-5 border-t border-slate-100 dark:border-slate-800 space-y-4"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+              {/* Pool Name */}
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Free Pool Name
+                </label>
+                <input
+                  type="text"
+                  maxLength={50}
+                  value={freeAutoDraft.name}
+                  onChange={(e) => setFreeAutoDraft((prev) => ({ ...prev, name: e.target.value }))}
+                  placeholder="Free Promo Pool"
+                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+
+              {/* Prize Reward Amount */}
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Prize Per Winner (₹)
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={"freeRewardAmount" in freeNumDrafts ? freeNumDrafts.freeRewardAmount : String(freeAutoDraft.freeRewardAmount)}
+                  onChange={(e) => {
+                    const cleaned = e.target.value.replace(/[^0-9]/g, "");
+                    setFreeNumDrafts((prev) => ({ ...prev, freeRewardAmount: cleaned }));
+                    if (cleaned !== "") {
+                      const n = Number(cleaned);
+                      if (Number.isFinite(n)) setFreeAutoDraft((prev) => ({ ...prev, freeRewardAmount: n }));
+                    }
+                  }}
+                  onBlur={() => {
+                    const raw = "freeRewardAmount" in freeNumDrafts ? freeNumDrafts.freeRewardAmount : String(freeAutoDraft.freeRewardAmount);
+                    const n = Number(raw);
+                    const clamped = raw.trim() === "" || !Number.isFinite(n) ? 10 : Math.min(100000, Math.max(1, n));
+                    setFreeAutoDraft((prev) => ({ ...prev, freeRewardAmount: clamped }));
+                    setFreeNumDrafts((prev) => {
+                      const next = { ...prev };
+                      delete next.freeRewardAmount;
+                      return next;
+                    });
+                  }}
+                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-black font-mono text-emerald-700 dark:text-emerald-300 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+                <div className="flex items-center gap-1 mt-1.5 flex-wrap">
+                  {[5, 10, 20, 50, 100].map((amt) => (
+                    <button
+                      key={amt}
+                      type="button"
+                      onClick={() => {
+                        setFreeNumDrafts((prev) => {
+                          const next = { ...prev };
+                          delete next.freeRewardAmount;
+                          return next;
+                        });
+                        setFreeAutoDraft((prev) => ({ ...prev, freeRewardAmount: amt }));
+                      }}
+                      className={`px-2 py-0.5 rounded-lg text-[10px] font-bold font-mono cursor-pointer border ${
+                        freeAutoDraft.freeRewardAmount === amt
+                          ? "bg-emerald-600 text-white border-emerald-600"
+                          : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700"
+                      }`}
+                    >
+                      ₹{amt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Direction */}
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Trade Direction
+                </label>
+                <select
+                  value={freeAutoDraft.tradeType}
+                  onChange={(e) => setFreeAutoDraft((prev) => ({ ...prev, tradeType: e.target.value as TradeType | "RANDOM" }))}
+                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="RANDOM">Auto Alternate (CALL / PUT)</option>
+                  <option value="CALL">Always CALL (UP)</option>
+                  <option value="PUT">Always PUT (DOWN)</option>
+                </select>
+              </div>
+
+              {/* Trading Pair */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                    Trading Pair
+                  </label>
+                  <label className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-600 dark:text-emerald-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={freeAutoDraft.rotatePairs}
+                      onChange={(e) => setFreeAutoDraft((prev) => ({ ...prev, rotatePairs: e.target.checked }))}
+                      className="accent-emerald-600 h-3 w-3 rounded"
+                    />
+                    Rotate
+                  </label>
+                </div>
+                <select
+                  disabled={freeAutoDraft.rotatePairs}
+                  value={freeAutoDraft.tradingSymbol}
+                  onChange={(e) => {
+                    const matched = POPULAR_TRADING_PAIRS.find((p) => p.symbol === e.target.value);
+                    if (matched) {
+                      setFreeAutoDraft((prev) => ({
+                        ...prev,
+                        assetPair: matched.pair,
+                        tradingSymbol: matched.symbol
+                      }));
+                    }
+                  }}
+                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500 disabled:opacity-50"
+                >
+                  {POPULAR_TRADING_PAIRS.map((p) => (
+                    <option key={p.symbol} value={p.symbol}>
+                      {p.pair}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Max Participants */}
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Max Players
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={"maxParticipants" in freeNumDrafts ? freeNumDrafts.maxParticipants : String(freeAutoDraft.maxParticipants)}
+                  onChange={(e) => {
+                    const cleaned = e.target.value.replace(/[^0-9]/g, "");
+                    setFreeNumDrafts((prev) => ({ ...prev, maxParticipants: cleaned }));
+                    if (cleaned !== "") {
+                      const n = Number(cleaned);
+                      if (Number.isFinite(n)) setFreeAutoDraft((prev) => ({ ...prev, maxParticipants: n }));
+                    }
+                  }}
+                  onBlur={() => {
+                    const raw = "maxParticipants" in freeNumDrafts ? freeNumDrafts.maxParticipants : String(freeAutoDraft.maxParticipants);
+                    const n = Number(raw);
+                    const clamped = raw.trim() === "" || !Number.isFinite(n) ? 50 : Math.min(1000, Math.max(2, n));
+                    setFreeAutoDraft((prev) => ({ ...prev, maxParticipants: clamped }));
+                    setFreeNumDrafts((prev) => {
+                      const next = { ...prev };
+                      delete next.maxParticipants;
+                      return next;
+                    });
+                  }}
+                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+
+              {/* Joining Window */}
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Joining Window (Sec)
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={"fundingDurationSeconds" in freeNumDrafts ? freeNumDrafts.fundingDurationSeconds : String(freeAutoDraft.fundingDurationSeconds)}
+                  onChange={(e) => {
+                    const cleaned = e.target.value.replace(/[^0-9]/g, "");
+                    setFreeNumDrafts((prev) => ({ ...prev, fundingDurationSeconds: cleaned }));
+                    if (cleaned !== "") {
+                      const n = Number(cleaned);
+                      if (Number.isFinite(n)) setFreeAutoDraft((prev) => ({ ...prev, fundingDurationSeconds: n }));
+                    }
+                  }}
+                  onBlur={() => {
+                    const raw = "fundingDurationSeconds" in freeNumDrafts ? freeNumDrafts.fundingDurationSeconds : String(freeAutoDraft.fundingDurationSeconds);
+                    const n = Number(raw);
+                    const clamped = raw.trim() === "" || !Number.isFinite(n) ? 120 : Math.min(86400, Math.max(30, n));
+                    setFreeAutoDraft((prev) => ({ ...prev, fundingDurationSeconds: clamped }));
+                    setFreeNumDrafts((prev) => {
+                      const next = { ...prev };
+                      delete next.fundingDurationSeconds;
+                      return next;
+                    });
+                  }}
+                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+
+              {/* Live Trade Expiry */}
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Trade Expiry
+                </label>
+                <select
+                  value={freeAutoDraft.tradeDurationSeconds}
+                  onChange={(e) => setFreeAutoDraft((prev) => ({ ...prev, tradeDurationSeconds: Number(e.target.value) as PoolTradeDuration }))}
+                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  {POOL_TRADE_DURATIONS.map((d) => (
+                    <option key={d.seconds} value={d.seconds}>
+                      {d.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Trigger & Delay */}
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                    Trigger
+                  </label>
+                  <select
+                    value={freeAutoDraft.launchTrigger}
+                    onChange={(e) => setFreeAutoDraft((prev) => ({ ...prev, launchTrigger: e.target.value as CallPutAutoLaunchTrigger }))}
+                    className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-2 py-2 text-[11px] font-bold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  >
+                    <option value="ON_SETTLE">On Settle</option>
+                    <option value="ON_LOCK">On Lock</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                    Gap (Sec)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={"delayBetweenPoolsSeconds" in freeNumDrafts ? freeNumDrafts.delayBetweenPoolsSeconds : String(freeAutoDraft.delayBetweenPoolsSeconds)}
+                    onChange={(e) => {
+                      const cleaned = e.target.value.replace(/[^0-9]/g, "");
+                      setFreeNumDrafts((prev) => ({ ...prev, delayBetweenPoolsSeconds: cleaned }));
+                      if (cleaned !== "") {
+                        const n = Number(cleaned);
+                        if (Number.isFinite(n)) setFreeAutoDraft((prev) => ({ ...prev, delayBetweenPoolsSeconds: n }));
+                      }
+                    }}
+                    onBlur={() => {
+                      const raw = "delayBetweenPoolsSeconds" in freeNumDrafts ? freeNumDrafts.delayBetweenPoolsSeconds : String(freeAutoDraft.delayBetweenPoolsSeconds);
+                      const n = Number(raw);
+                      const clamped = raw.trim() === "" || !Number.isFinite(n) ? 5 : Math.min(300, Math.max(0, n));
+                      setFreeAutoDraft((prev) => ({ ...prev, delayBetweenPoolsSeconds: clamped }));
+                      setFreeNumDrafts((prev) => {
+                        const next = { ...prev };
+                        delete next.delayBetweenPoolsSeconds;
+                        return next;
+                      });
+                    }}
+                    className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-2 text-xs font-bold font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 flex-wrap">
+              <span className="text-[11px] text-slate-500">
+                Sponsored Free Pool runs 24/7 with ₹0 entry fee and automatic server settlement.
+              </span>
+              <button
+                type="submit"
+                disabled={isSavingFreeAuto}
+                className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {isSavingFreeAuto ? "Saving..." : "Save Free Pool Settings"}
               </button>
             </div>
           </form>

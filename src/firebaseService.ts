@@ -36,6 +36,8 @@ import {
   CallPutAutoLaunchConfig,
   DEFAULT_CALL_PUT_AUTO_LAUNCH_SLOT,
   DEFAULT_CALL_PUT_AUTO_LAUNCH_CONFIG,
+  FreePoolAutoLaunchConfig,
+  DEFAULT_FREE_POOL_AUTO_LAUNCH_CONFIG,
   DEFAULT_AUTO_LAUNCH_ROTATION_PAIRS,
   PoolTradeDuration,
   CallPutSettlementSummary,
@@ -522,6 +524,153 @@ export async function saveCallPutAutoLaunchConfig(
   await setDoc(ref, normalized);
   if (normalized.enabled) {
     triggerServerCallPutAutoLaunchSync(false).catch(() => {});
+  }
+  return normalized;
+}
+
+/**
+ * Free Pool Auto-Launch Config (Admin ON/OFF back-to-back sponsored free promo pools)
+ */
+export function normalizeFreePoolAutoLaunchConfig(
+  raw?: Partial<FreePoolAutoLaunchConfig> | null
+): FreePoolAutoLaunchConfig {
+  const base = DEFAULT_FREE_POOL_AUTO_LAUNCH_CONFIG;
+  const allowedDurations: PoolTradeDuration[] = [30, 60, 180, 300];
+  const rawTradeDur = Number(raw?.tradeDurationSeconds);
+  const tradeDurationSeconds: PoolTradeDuration = allowedDurations.includes(
+    rawTradeDur as PoolTradeDuration
+  )
+    ? (rawTradeDur as PoolTradeDuration)
+    : base.tradeDurationSeconds;
+
+  const rewardRaw = Number(raw?.freeRewardAmount);
+  const freeRewardAmount =
+    Number.isFinite(rewardRaw) && rewardRaw >= 1
+      ? Math.min(100000, Math.round(rewardRaw))
+      : base.freeRewardAmount;
+
+  const fundingRaw = Number(raw?.fundingDurationSeconds);
+  const fundingDurationSeconds =
+    Number.isFinite(fundingRaw) && fundingRaw >= 30
+      ? Math.min(86400, Math.round(fundingRaw))
+      : base.fundingDurationSeconds;
+
+  const maxPartRaw = Number(raw?.maxParticipants);
+  const maxParticipants =
+    Number.isFinite(maxPartRaw) && maxPartRaw >= 2
+      ? Math.min(1000, Math.round(maxPartRaw))
+      : base.maxParticipants;
+
+  const delayRaw = Number(raw?.delayBetweenPoolsSeconds);
+  const delayBetweenPoolsSeconds =
+    Number.isFinite(delayRaw) && delayRaw >= 0
+      ? Math.min(300, Math.round(delayRaw))
+      : base.delayBetweenPoolsSeconds;
+
+  const tradeType: TradeType | "RANDOM" =
+    raw?.tradeType === "CALL" || raw?.tradeType === "PUT" ? raw.tradeType : "RANDOM";
+
+  const launchTrigger = raw?.launchTrigger === "ON_LOCK" ? "ON_LOCK" : "ON_SETTLE";
+
+  const rotationPairs =
+    Array.isArray(raw?.rotationPairs) && raw.rotationPairs.length > 0
+      ? raw.rotationPairs.filter((p) => p && p.pair && p.symbol)
+      : DEFAULT_AUTO_LAUNCH_ROTATION_PAIRS;
+
+  const name =
+    typeof raw?.name === "string" && raw.name.trim()
+      ? raw.name.trim().slice(0, 50)
+      : base.name;
+
+  return {
+    enabled: !!raw?.enabled,
+    name,
+    freeRewardAmount,
+    tradeType,
+    assetPair:
+      typeof raw?.assetPair === "string" && raw.assetPair.trim()
+        ? raw.assetPair.trim()
+        : base.assetPair,
+    tradingSymbol:
+      typeof raw?.tradingSymbol === "string" && raw.tradingSymbol.trim()
+        ? raw.tradingSymbol.trim()
+        : base.tradingSymbol,
+    rotatePairs: !!raw?.rotatePairs,
+    rotationPairs: rotationPairs.length > 0 ? rotationPairs : DEFAULT_AUTO_LAUNCH_ROTATION_PAIRS,
+    maxParticipants,
+    fundingDurationSeconds,
+    tradeDurationSeconds,
+    launchTrigger,
+    delayBetweenPoolsSeconds,
+    roundCounter:
+      typeof raw?.roundCounter === "number" && Number.isFinite(raw.roundCounter)
+        ? Math.max(0, Math.floor(raw.roundCounter))
+        : 0,
+    ...(raw?.lastLaunchedPoolId ? { lastLaunchedPoolId: raw.lastLaunchedPoolId } : {}),
+    ...(raw?.lastLaunchedAt ? { lastLaunchedAt: raw.lastLaunchedAt } : {}),
+    ...(raw?.updatedAt ? { updatedAt: raw.updatedAt } : {}),
+    ...(raw?.updatedBy ? { updatedBy: raw.updatedBy } : {})
+  };
+}
+
+export function subscribeFreePoolAutoLaunchConfig(
+  callback: (config: FreePoolAutoLaunchConfig) => void
+): () => void {
+  const ref = doc(db, "app_settings", "free_pool_auto_launch_config");
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.exists()) {
+        callback(normalizeFreePoolAutoLaunchConfig(snap.data() as Partial<FreePoolAutoLaunchConfig>));
+      } else {
+        callback({ ...DEFAULT_FREE_POOL_AUTO_LAUNCH_CONFIG });
+      }
+    },
+    () => {
+      callback({ ...DEFAULT_FREE_POOL_AUTO_LAUNCH_CONFIG });
+    }
+  );
+}
+
+export async function triggerServerFreePoolAutoLaunchSync(
+  forceNow = false
+): Promise<{
+  ok: boolean;
+  launched?: boolean;
+  poolId?: string;
+  reason?: string;
+}> {
+  try {
+    const resp = await fetch("/api/free-pool/auto-launch/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ forceNow: !!forceNow })
+    });
+    const data = await resp.json().catch(() => ({ ok: false }));
+    return data;
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function saveFreePoolAutoLaunchConfig(
+  updates: Partial<FreePoolAutoLaunchConfig>,
+  updatedBy?: string
+): Promise<FreePoolAutoLaunchConfig> {
+  const ref = doc(db, "app_settings", "free_pool_auto_launch_config");
+  const existingSnap = await getDoc(ref).catch(() => null);
+  const existingData = existingSnap?.exists()
+    ? (existingSnap.data() as Partial<FreePoolAutoLaunchConfig>)
+    : {};
+  const normalized = normalizeFreePoolAutoLaunchConfig({
+    ...existingData,
+    ...updates,
+    updatedAt: new Date().toISOString(),
+    updatedBy: updatedBy || "Admin"
+  });
+  await setDoc(ref, normalized);
+  if (normalized.enabled) {
+    triggerServerFreePoolAutoLaunchSync(false).catch(() => {});
   }
   return normalized;
 }
